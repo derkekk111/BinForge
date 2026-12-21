@@ -6,6 +6,36 @@ Run this on a **Linux amd64** machine (or a native x86_64 VM). A full matrix is 
 
 All commands run from the repository root. In the example container that path is `/workspace/BinForge`.
 
+## Where the code lives
+
+These steps are not in upstream [SoftSec-KAIST/BinForge](https://github.com/SoftSec-KAIST/BinForge). Clone this fork and check out commit `e132f1a` (`Add decompile-verify task extraction for BinKit and Popcon`):
+
+```text
+https://github.com/derkekk111/BinForge
+```
+
+`scripts/extract_verify_tasks.py` is in that tree, along with the other changes below. Published upstream binary archives do not include the captured DWARF sources, so the rebuild in this guide is required.
+
+Changes on top of upstream:
+
+| File | Change |
+|--|--|
+| `scripts/extract_verify_tasks.py` | Collects saved x86_64 variants into one task JSON file per project, plus `index.json` and `skipped.json`. |
+| `binforge/verify_tasks.py` | Reads DWARF and machine code and writes tasks (`binary_path`, `function_address`, `candidate`, `bindings`, `interfaces`). Also copies the source files a binary's line table references. |
+| `binforge/compile_manager.py` | When `BINFORGE_VERIFY_SOURCES_DIR` is set, exports compile commands and saves those sources before the build tree is deleted. For x86_64 it also writes the per-variant tasks. |
+| `binforge/config.py` | `BINFORGE_NUM_JOBS` and `BINFORGE_MAX_JOBS` override the default job count. |
+| `requirements.txt` | Adds `pyelftools` and `capstone` for DWARF parsing and x86-64 disassembly. |
+| `config/examples/binkit-verify-x86_64.yaml` | Full BinKit x86_64 matrix. |
+| `config/examples/popcon-verify-x86_64.yaml` | Full Popcon x86_64 matrix. |
+| `config/examples/binkit-verify-smoke.yaml` | Small smoke matrix (`spell`, `macchanger`). |
+| `config/examples/binkit-verify-smoke-gcc.yaml` | Same smoke matrix, GCC only. |
+| `config/examples/gcc_toolchain_x86_64.yaml` | GCC 8.5.0–13.3.0 built for x86_64 only. |
+| `scripts/run_verify_pipeline.sh` | One-shot: toolchains, both dataset builds, both extractions. Log: `out/verify_pipeline.log`. |
+| `scripts/verify_tasks_demo.py` | Builds one small project and writes a single `decompile_verify.json`. |
+| `tests/test_verify_tasks.py` | Checks task extraction. Fixtures are under `tests/fixtures/verify_tasks/`. |
+| `docs/producing_decompile_verify_dataset.md` | This guide. |
+| `docs/decompile-verify-dataset.md` | Longer notes on the same pipeline, including Docker and build monitoring. |
+
 ## What you get
 
 | Path | Contents |
