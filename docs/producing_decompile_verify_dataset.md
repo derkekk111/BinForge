@@ -1,0 +1,195 @@
+# Producing the decompile-verify dataset
+
+Rebuild the BinForge **BinKit** and **Popcon** binaries for **x86_64** with DWARF debug info, keep the source files those binaries reference, and extract one decompile-verify task JSON file per project.
+
+Run this on a **Linux amd64** machine (or a native x86_64 VM). A full matrix is about 51 BinKit projects and 100 Popcon projects, each built with 19 compilers and 6 optimization levels (roughly 5.8k and 11.4k variants). Plan on days of compute and hundreds of gigabytes of disk once toolchains and outputs are on disk. An Apple Silicon host under QEMU is only suitable for the smoke test below.
+
+All commands run from the repository root. In the example container that path is `/workspace/BinForge`.
+
+## What you get
+
+| Path | Contents |
+|--|--|
+| `out/binkit/bins/` and `out/popcon/bins/` | Built ELF binaries |
+| `out/verify-sources/binkit/` and `out/verify-sources/popcon/` | Source files the DWARF line tables point at, plus per-variant flags |
+| `out/decompile_verify/binkit/<project>.json` | Tasks for one BinKit project |
+| `out/decompile_verify/popcon/<project>.json` | Tasks for one Popcon project |
+| `out/decompile_verify/*/index.json` | Task and variant counts |
+| `out/decompile_verify/*/skipped.json` | Functions that were not turned into tasks |
+
+Each task has `binary_path`, `function_address`, `candidate` (the original source function), `bindings`, `interfaces`, and `name`. Published BinForge binary archives do not include the captured sources, so extraction requires this rebuild with `BINFORGE_VERIFY_SOURCES_DIR` set.
+
+Configs used:
+
+| Config | Role |
+|--|--|
+| `config/examples/binkit-verify-x86_64.yaml` | Full BinKit x86_64 matrix |
+| `config/examples/popcon-verify-x86_64.yaml` | Full Popcon x86_64 matrix |
+| `config/examples/binkit-verify-smoke.yaml` | Two projects, `gcc-13.3.0` and `clang-19.1.7`, `-O0` and `-O2` |
+| `config/examples/binkit-verify-smoke-gcc.yaml` | Same smoke set, GCC only |
+| `config/examples/gcc_toolchain_x86_64.yaml` | GCC 8.5.0–13.3.0 for x86_64 only |
+
+## 1. Environment
+
+Use Ubuntu 24.04. The example image is built from `docs/Dockerfile`:
+
+```bash
+docker build -f docs/Dockerfile -t binforge:ubuntu24 \
+  --build-arg USER_ID="$(id -u)" --build-arg GROUP_ID="$(id -g)" docs
+```
+
+Keep the checkout at a stable path. Installed compilers record absolute paths.
+
+```bash
+mkdir -p "$HOME/archive_binforge"
+docker run -it --name binforge-dev \
+  -v "$PWD:/workspace/BinForge" \
+  -v "$HOME/archive_binforge:/home/binforge/archive_binforge" \
+  binforge:ubuntu24
+```
+
+Re-enter later with `docker start -ai binforge-dev`.
+
+If the repo is bind-mounted from macOS, `tools/` must live on a case-sensitive filesystem before any toolchain build:
+
+```bash
+mkdir -p "$HOME/binforge-tools"
+if [[ ! -L tools ]]; then
+  rsync -a tools/ "$HOME/binforge-tools/" 2>/dev/null || true
+  rm -rf tools
+  ln -sfn "$HOME/binforge-tools" tools
+fi
+```
+
+### Python
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-venv
+python3 -m venv bfenv
+source bfenv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+```
+
+Activate `bfenv` in every new shell before the Python commands below. `requirements.txt` includes `pyelftools` and `capstone`, which the extractor uses.
+
+On a small VM, cap parallelism before the first compile (the default config asks for 32 jobs):
+
+```bash
+export BINFORGE_NUM_JOBS=2
+export BINFORGE_MAX_JOBS=2
+```
+
+### System packages, toolchains, wrappers, B2R2
+
+```bash
+python scripts/install_default_packages.py
+python scripts/setup_ctng.py
+python scripts/setup_gcc.py --build-bootstrap
+python scripts/setup_gcc.py --build-toolchains
+python scripts/setup_clang.py
+python scripts/setup_gcc.py --status
+python scripts/setup_clang.py --status
+python scripts/link_toolchains.py
+python scripts/setup_wrapper.py --wrap
+sudo apt-get install -y dotnet-sdk-10.0
+python scripts/setup_b2r2.py
+```
+
+`link_toolchains.py` registers GCC 13.3.0 for every architecture, so the full `--build-toolchains` step is the reliable setup. To watch toolchain builds from another shell: `python scripts/monitor_compilers.py`.
+
+## 2. Smoke test
+
+```bash
+source bfenv/bin/activate
+export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/smoke"
+python scripts/compile.py \
+  --config config/examples/binkit-verify-smoke.yaml \
+  --base-path "$PWD/out/binkit-verify-smoke" --build
+python scripts/extract_verify_tasks.py \
+  --base-path "$PWD/out/binkit-verify-smoke" \
+  --sources "$PWD/out/verify-sources/smoke" \
+  --out "$PWD/out/decompile_verify/smoke"
+```
+
+Expect `out/decompile_verify/smoke/spell.json`, `macchanger.json`, and `index.json`. Use `config/examples/binkit-verify-smoke-gcc.yaml` to skip Clang.
+
+## 3. Paper sources
+
+Download `paper-sources.tar` from the Zenodo record in [source reproducibility](https://github.com/SoftSec-KAIST/BinForge/blob/main/docs/source-reproducibility.md) and place it at:
+
+```text
+~/archive_binforge/snapshots/paper-sources.tar
+```
+
+Inside the container that path is `/home/binforge/archive_binforge/snapshots/paper-sources.tar`. Check it against the tracked checksum:
+
+```bash
+repo_root="$PWD"
+(cd "$HOME/archive_binforge/snapshots" && \
+  sha256sum -c "$repo_root/config/source-snapshots/paper-sources.tar.sha256")
+```
+
+BinForge checks the archive against `config/source-snapshots/paper-sources.json` and then builds without downloading project sources.
+
+## 4. Build BinKit and Popcon
+
+`BINFORGE_VERIFY_SOURCES_DIR` must be set for the `--build` commands. That is what copies DWARF sources before the work tree is deleted and writes per-variant tasks for x86_64.
+
+```bash
+source bfenv/bin/activate
+
+python scripts/compile.py --config config/examples/binkit-verify-x86_64.yaml \
+  --build-deps --source-mode paper --source-dataset binkit
+python scripts/compile.py --config config/examples/popcon-verify-x86_64.yaml \
+  --build-deps --source-mode paper --source-dataset popcon
+
+export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/binkit"
+python scripts/compile.py --config config/examples/binkit-verify-x86_64.yaml \
+  --base-path "$PWD/out/binkit" --build \
+  --source-mode paper --source-dataset binkit
+
+export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/popcon"
+python scripts/compile.py --config config/examples/popcon-verify-x86_64.yaml \
+  --base-path "$PWD/out/popcon" --build \
+  --source-mode paper --source-dataset popcon
+```
+
+To follow a build from another shell:
+
+```bash
+python scripts/monitor_build.py --base-path "$PWD/out/binkit"
+python scripts/monitor_build.py --base-path "$PWD/out/popcon"
+```
+
+## 5. Extract tasks
+
+```bash
+python scripts/extract_verify_tasks.py \
+  --base-path "$PWD/out/binkit" \
+  --sources "$PWD/out/verify-sources/binkit" \
+  --out "$PWD/out/decompile_verify/binkit"
+
+python scripts/extract_verify_tasks.py \
+  --base-path "$PWD/out/popcon" \
+  --sources "$PWD/out/verify-sources/popcon" \
+  --out "$PWD/out/decompile_verify/popcon"
+```
+
+The script prints task, variant, and skip counts. Pass `--no-dedupe` to keep duplicate tasks. Optional binary checks:
+
+```bash
+python scripts/validate_binaries.py "$PWD/out/binkit/bins"
+python scripts/validate_binaries.py "$PWD/out/popcon/bins"
+```
+
+## One-shot
+
+After the environment and `paper-sources.tar` are in place:
+
+```bash
+bash scripts/run_verify_pipeline.sh
+```
+
+The script logs to `out/verify_pipeline.log`. It builds the x86_64 GCC set from `config/examples/gcc_toolchain_x86_64.yaml`, then runs the dependency install, both dataset builds, and both extractions.

@@ -1,0 +1,38 @@
+# Minimal decompile-verify smoke: x86_64 + gcc-13.3.0 only (no Clang).
+# Use when Clang toolchains are not built yet.
+build:
+  arch:
+  - x86_64
+  compiler:
+  - gcc-13.3.0
+  opti:
+  - O0
+  - O2
+  # Match Space verifier flags (gcc -O2 -fno-builtin): no pie / stack protector / no_inline.
+  extra_compiler_options:
+    pie: false
+    no_inline: false
+    stack_protector: false
+  combine_extra_compiler_options: false
+projects:
+  spell:
+    version: 1.1
+    source:
+      type: url
+      value: https://ftp.gnu.org/gnu/spell/spell-1.1.tar.gz
+      archive:
+        group: gnu
+        name: spell.tar.gz
+        md5: c1dc2c4fd30b28d6480279b79a6fb889
+  macchanger:
+    version: 1.6.0
+    source:
+      type: url
+      value: https://ftp.gnu.org/gnu/macchanger/macchanger-1.6.0.tar.gz
+      archive:
+        group: gnu
+        name: macchanger.tar.gz
+        md5: 1257b18e9067a8192c9747da52aabdda
+targets:
+- spell
+- macchanger

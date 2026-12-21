@@ -113,6 +113,11 @@ ARCHIVE_ROOT = os.path.expanduser(str(CONFIG.get("ARCHIVE_ROOT", ARCHIVE_ROOT)))
 CONFIG["ARCHIVE_ROOT"] = ARCHIVE_ROOT
 NUM_JOBS = int(CONFIG["NUM_JOBS"])
 MAX_JOBS = int(CONFIG["MAX_JOBS"])
+# This VM has 4 CPUs and 8 GB. defaults.yaml asks for 32 jobs, which got the compiler killed.
+if os.environ.get("BINFORGE_NUM_JOBS", "").strip():
+    NUM_JOBS = int(os.environ["BINFORGE_NUM_JOBS"])
+if os.environ.get("BINFORGE_MAX_JOBS", "").strip():
+    MAX_JOBS = int(os.environ["BINFORGE_MAX_JOBS"])
 if NUM_JOBS < 1 or MAX_JOBS < 1:
     raise ValueError("NUM_JOBS and MAX_JOBS must be positive integers")
 CONFIG["NUM_JOBS"] = NUM_JOBS

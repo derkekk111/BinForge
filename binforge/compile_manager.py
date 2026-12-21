@@ -667,6 +667,8 @@ def _compile_project_impl(
 
         command_cmake = f"cmake -DCMAKE_INSTALL_PREFIX={install_prefix}"
         command_cmake = f"{command_cmake} -DCMAKE_BUILD_TYPE=Debug" # Debug for TikNib
+        if os.environ.get("BINFORGE_VERIFY_SOURCES_DIR"):
+            command_cmake = f"{command_cmake} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
         command_cmake = f"{command_cmake} -DCMAKE_TOOLCHAIN_FILE={toolchain_cmake_file_path} {state.extra_conf_options}"
 
         cmake_source_arg = get_cmake_source_arg(project, work_dir_path, build_path)
@@ -770,6 +772,36 @@ def _compile_project_impl(
         logger.info(f"[RESULT] {num_compiled_bins}: {project_name} {compiler} {arch} {optmz} !!!!")
     else:
         logger.info(f"[RESULT] {num_compiled_bins}: {project_name} {compiler} {arch} {optmz}")
+
+    ##! Keep the sources DWARF points at, for decompile-verify task extraction
+    verify_sources_dir = os.environ.get("BINFORGE_VERIFY_SOURCES_DIR")
+    if verify_sources_dir and success and not EXTRA_DEP:
+        from pathlib import Path
+        from binforge.verify_tasks import save_variant_sources
+        variant = {
+            "name": compiletype, "project": project_name, "compiler": compiler, "arch": arch,
+            "opt": optmz, "pie": PIE, "no_inline": NO_INLINE, "stack_protector": STACK_PROTECTOR,
+            "cflags": f"{common_options} {state.extra_cflags}", "ldflags": state.extra_ldflags,
+            "binary_prefix": f"{log_prefix}_",
+        }
+        saved = None
+        try:
+            saved = save_variant_sources(
+                [Path(install_prefix) / f for f in filtered_files],
+                Path(work_dir_path),
+                Path(verify_sources_dir) / project_name / compiletype,
+                variant,
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not save verify sources for %s: %s", log_prefix, exc)
+        if saved is not None and arch == "x86_64":
+            try:
+                from binforge.verify_tasks import write_variant_tasks
+                copied = [Path(output_bins_path) / f"{log_prefix}_{os.path.basename(file)}"
+                          for file in filtered_files]
+                write_variant_tasks(copied, saved, original_root=str(Path(work_dir_path).resolve()))
+            except Exception as exc:
+                logger.warning("Could not extract verify tasks for %s: %s", log_prefix, exc)
 
     ##! Cleanup
     command_cleanup = f"rm -rf {work_dir_path}"
