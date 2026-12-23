@@ -97,6 +97,7 @@ def preprocess(entry: dict) -> bytes | None:
             argv.append(arg)
     # Without these two, glibc headers turn printf into __printf_chk and atoi into an inline
     # strtol, neither of which the source calls.
-    argv += ["-E", "-w", "-U_FORTIFY_SOURCE", "-D__NO_INLINE__=1"]
+    # Many a config.h defines _FORTIFY_SOURCE unless it is defined already, so define it as off.
+    argv += ["-E", "-w", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-D__NO_INLINE__=1"]
     result = subprocess.run(argv, cwd=entry["directory"], capture_output=True)
     return result.stdout if result.returncode == 0 else None

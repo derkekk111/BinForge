@@ -6,6 +6,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence, Set
 from functools import cached_property
+from itertools import takewhile
 from typing import NamedTuple
 
 from clang.cindex import CursorKind as K
@@ -27,6 +28,8 @@ INLINE = {"inline", "__inline", "__inline__"}
 FORCED_INLINE = {"gnu_inline", "always_inline"}
 LINE_MARKER = re.compile(rb'^#\s*(?:line\s+)?(\d+)\s+"((?:[^"\\]|\\.)*)".*$', re.M)
 DIRECTIVE = re.compile(r"^#.*\n?", re.M)
+# libclang does not report what an alignment refers to.
+ALIGNMENT = {"_Alignas", "alignas", "aligned", "__aligned__"}
 PACK = re.compile(rb"^#\s*pragma\s+pack.*$", re.M)
 # C23 keywords, spelled for the C17 compiler that checks candidates.
 C23 = {
@@ -53,6 +56,8 @@ def _layout(cursor) -> int | None:
     if cursor.kind == K.TYPE_REF:  # naming a type is not using its layout
         return None
     t = cursor.type.get_canonical()
+    if cursor.kind == K.BINARY_OPERATOR and t.kind == T.LONG:  # maybe a difference of pointers
+        t = next(cursor.get_children()).type.get_canonical()
     if cursor.kind == K.FUNCTION_DECL:
         t = t.get_result().get_canonical()
     if cursor.kind in POINTER_ARITHMETIC and t.kind == T.POINTER:
@@ -160,12 +165,14 @@ class _Chunk:
         if key not in self._references:
             self._references[key] = found = set()
             stack = []
+            array_sizes = set() if initializer else {t.start for t in self.tokens if t.depth}
             for c in self.cursors:
                 if c.kind in (K.FUNCTION_DECL, K.VAR_DECL) and (offset := _layout(c)) is not None:
                     found.add((offset, True))
                 stack += [k for k in c.get_children()
                           if (body or k.kind != K.COMPOUND_STMT)
-                          and (initializer or c.kind != K.VAR_DECL or not k.kind.is_expression())]
+                          and (initializer or c.kind != K.VAR_DECL or not k.kind.is_expression()
+                               or k.extent.start.offset in array_sizes)]
             while stack:
                 c = stack.pop()
                 children = list(c.get_children())
@@ -197,7 +204,7 @@ class _Chunk:
     def _edited(self, *edits: Iterator[tuple[int, int, str]]) -> str:
         """The text ``tokens`` covers, with each ``(start, end)`` replaced."""
         pieces, position = [], self.start
-        for start, end, new in sorted(e for group in (*edits, self._deallocators()) for e in group):
+        for start, end, new in sorted(e for group in (*edits, self._deallocators(), self._leading_attributes()) for e in group):
             pieces += [self.text(position, start), new]
             position = end
         return "".join(pieces) + self.text(position, self.body.extent.start.offset if self.body else self.stop)
@@ -209,6 +216,30 @@ class _Chunk:
             if t.attribute and t.text.strip("_") == "malloc" and opening.text == "(":
                 closing = next(c for c in self.tokens[i + 2:] if c.depth == opening.depth)
                 yield opening.start, closing.end, ""
+
+    def _leading_attributes(self) -> Iterator[tuple[int, int, str]]:
+        """Moves [[...]] to the front: clang allows __attribute__ before it, gcc does not."""
+        i = 0
+        while i < len(self.tokens) and self.tokens[i].text in {"__attribute__", "__attribute"}:
+            i = 2 + next(k for k in range(i + 1, len(self.tokens) - 1) if self.tokens[k + 1].text == ")"
+                         and self.tokens[k + 1].depth == self.tokens[i].depth)
+        if i:
+            while [t.text for t in self.tokens[i:i + 2]] == ["[", "["]:
+                closing = next(k for k in range(i + 1, len(self.tokens))
+                               if self.tokens[k].text == "]" and self.tokens[k].depth == self.tokens[i].depth)
+                start, end = self.tokens[i].start, self.tokens[closing].end
+                yield self.start, self.start, self.text(start, end) + " "
+                yield start, end, ""
+                i = closing + 1
+
+    def alignment_names(self) -> set[str]:
+        """Words used in alignment expressions."""
+        text = self.data[self.start:self.end]
+        if not any(word.encode() in text for word in ALIGNMENT):
+            return set()
+        tokens = _tokens(self.tu, self.data, self.start, self.end)
+        return {t.text for i, a in enumerate(tokens) if a.text in ALIGNMENT
+                for t in takewhile(lambda t: t.depth > a.depth or t.text == "(", tokens[i + 1:])}
 
     def _linkage(self) -> Iterator[tuple[int, int, str]]:
         """Removes what gives a function or global internal linkage."""
@@ -270,9 +301,8 @@ class _Chunk:
         text = self._edited(self._linkage(), self._initializers(), self._array_sizes())
         return text if any(t.text == "extern" and not t.depth for t in self.tokens) else "extern " + text
 
-    def exported(self) -> str:
-        """The function definition with external linkage."""
-        return self._edited(self._linkage()) + self.text(self.body.extent.start.offset, self.end)
+    def definition(self, external: bool) -> str:
+        return self._edited(*[self._linkage()] * external) + self.text(self.body.extent.start.offset, self.end)
 
 
 def _parse(data: bytes, standard: str) -> tuple[int, object]:
@@ -302,6 +332,7 @@ class SourceUnit:
         self.functions: dict[str, int] = {}
         self._declared: dict[str, object] = {}
         self._globals: dict[int, str] = {}
+        self._typedefs: dict[str, int] = {}
         self.variables: set[str] = set()  # defined here, not merely declared extern
         for c in tu.cursor.get_children():
             if not c.location.file:
@@ -313,6 +344,8 @@ class SourceUnit:
             index = len(self._chunks) - 1
             if c.kind in TAGS:
                 self._tags.setdefault(c.get_usr(), set()).add(index)
+            elif c.kind == K.TYPEDEF_DECL:
+                self._typedefs[c.spelling] = c.location.offset
             elif c.kind == K.VAR_DECL:
                 self._globals[c.location.offset] = c.spelling
                 if c.storage_class != StorageClass.EXTERN:
@@ -404,7 +437,8 @@ class SourceUnit:
                     stack += [(other, contents) for other in self._tags[c.get_usr()] if other != index]
             if not contents or chunk.constants:
                 continue
-            for offset, inside in chunk.references(not external(chunk), not extern(chunk)):
+            aligned = {(self._typedefs[name], True) for name in chunk.alignment_names() & self._typedefs.keys()}
+            for offset, inside in chunk.references(not external(chunk), not extern(chunk)) | aligned:
                 used.add(offset)
                 other = self._find(offset)
                 if other >= 0 and other != index:
@@ -429,7 +463,7 @@ class SourceUnit:
 
         defined = [self._chunks[i] for i in sorted(needed) if self._chunks[i].body and not external(self._chunks[i])]
         head = join(text for _, text in sorted(declarations()))
-        body = join(c.exported() if c is root else c.text(c.start, c.end) for c in defined)
+        body = join(c.definition(c is root) for c in defined)
         if self._c23:
             words = sorted(set(C23_WORD.findall(head + body)))
             head = "".join(f"#define {word} {C23[word]}\n" for word in words) + head

@@ -75,17 +75,53 @@ IMPORT_ALIASES = {
               "#undef atoll\n#define atoll(s) (strtoll((s), 0, 10))"),
     "atof": ("strtod", "double strtod(const char *s, char **end);", "#undef atof\n#define atof(s) (strtod((s), 0))"),
 }
+
+
+def _fortified(name: str, result: str, params: str) -> tuple[str, str, str]:
+    """glibc's checked variant of ``name``, its declaration, and the macro that calls it.
+
+    glibc adds the parameters ``flag`` and ``sizeN``; the latter is the size of the object at ``to``.
+    """
+    checked, names = f"__{name}_chk", re.findall(r"(\w+|\.{3})(?:, |$)", params)
+    if names[-1] == "...":
+        names.remove("fmt")  # so that __VA_ARGS__ is never empty
+    added = {"flag": "1", "size0": "__builtin_object_size((to), 0)", "size1": "__builtin_object_size((to), 1)"}
+    passed = ", ".join({**added, "...": "__VA_ARGS__"}.get(n, f"({n})") for n in names)
+    given = ", ".join(n for n in names if n not in added)
+    return checked, f"{result} {checked}({params});", f"#undef {name}\n#define {name}({given}) {checked}({passed})"
+
+
 # Source spelling → fortified import the binary may have when built with _FORTIFY_SOURCE.
-FORTIFY_ALIASES = {
-    "printf": ("__printf_chk", "int __printf_chk(int flag, const char *fmt, ...);",
-               "#undef printf\n#define printf(...) __printf_chk(1, __VA_ARGS__)"),
-    "fprintf": ("__fprintf_chk", "int __fprintf_chk(void *fp, int flag, const char *fmt, ...);",
-                "#undef fprintf\n#define fprintf(fp, ...) __fprintf_chk((fp), 1, __VA_ARGS__)"),
-    "sprintf": ("__sprintf_chk", "int __sprintf_chk(char *buf, int flag, unsigned long size, const char *fmt, ...);",
-                "#undef sprintf\n#define sprintf(buf, ...) __sprintf_chk((buf), 1, __builtin_object_size(buf, 2), __VA_ARGS__)"),
-    "snprintf": ("__snprintf_chk", "int __snprintf_chk(char *buf, unsigned long n, int flag, unsigned long size, const char *fmt, ...);",
-                 "#undef snprintf\n#define snprintf(buf, n, ...) __snprintf_chk((buf), (n), 1, __builtin_object_size(buf, 2), __VA_ARGS__)"),
-}
+FORTIFY_ALIASES = {name: _fortified(name, result, params) for result, names, params in (
+    ("int", "printf", "int flag, const char *fmt, ..."),
+    ("int", "fprintf", "void *fp, int flag, const char *fmt, ..."),
+    ("int", "dprintf", "int fd, int flag, const char *fmt, ..."),
+    ("int", "asprintf", "char **out, int flag, const char *fmt, ..."),
+    ("int", "sprintf", "char *to, int flag, unsigned long size1, const char *fmt, ..."),
+    ("int", "snprintf", "char *to, unsigned long n, int flag, unsigned long size1, const char *fmt, ..."),
+    ("int", "vprintf", "int flag, const char *fmt, void *args"),
+    ("int", "vfprintf", "void *fp, int flag, const char *fmt, void *args"),
+    ("int", "vdprintf", "int fd, int flag, const char *fmt, void *args"),
+    ("int", "vasprintf", "char **out, int flag, const char *fmt, void *args"),
+    ("int", "vsprintf", "char *to, int flag, unsigned long size1, const char *fmt, void *args"),
+    ("int", "vsnprintf", "char *to, unsigned long n, int flag, unsigned long size1, const char *fmt, void *args"),
+    ("void *", "memcpy memmove mempcpy", "void *to, const void *from, unsigned long n, unsigned long size0"),
+    ("void *", "memset", "void *to, int byte, unsigned long n, unsigned long size0"),
+    ("void", "explicit_bzero", "void *to, unsigned long n, unsigned long size0"),
+    ("char *", "strcpy strcat stpcpy", "char *to, const char *from, unsigned long size1"),
+    ("char *", "strncpy strncat stpncpy", "char *to, const char *from, unsigned long n, unsigned long size1"),
+    ("char *", "fgets fgets_unlocked", "char *to, unsigned long size1, int n, void *fp"),
+    ("unsigned long", "fread fread_unlocked", "void *to, unsigned long size0, unsigned long item, unsigned long n, void *fp"),
+    ("long", "read", "int fd, void *to, unsigned long n, unsigned long size0"),
+    ("long", "pread pread64", "int fd, void *to, unsigned long n, long offset, unsigned long size0"),
+    ("long", "recv", "int fd, void *to, unsigned long n, unsigned long size0, int flags"),
+    ("long", "readlink", "const char *path, char *to, unsigned long n, unsigned long size1"),
+    ("long", "readlinkat", "int fd, const char *path, char *to, unsigned long n, unsigned long size1"),
+    ("char *", "getcwd", "char *to, unsigned long n, unsigned long size1"),
+    ("char *", "realpath", "const char *path, char *to, unsigned long size1"),
+    ("int", "poll", "void *to, unsigned long n, int timeout, unsigned long size0"),
+    ("int", "gethostname", "char *to, unsigned long n, unsigned long size1"),
+) for name in names.split()}
 ALIAS_DECLARATIONS = {name: declaration for name, declaration, _ in (*IMPORT_ALIASES.values(), *FORTIFY_ALIASES.values())}
 # Code-generation flags a fixer must not add or drop; recorded with every task.
 CODEGEN_FLAG = re.compile(r"^-(O\w*|g\w*|f(no-)?(pie|PIE|pic|PIC|inline\S*|stack-protector\S*|omit-frame-pointer|lto\S*)|m\S+|no-pie|pie)$")
@@ -148,10 +184,10 @@ def save_variant_sources(binaries: list[Path], work_dir: Path, dest: Path, varia
     for binary in binaries:
         for path in _dwarf_source_files(binary):
             source = Path(path)
-            try:
-                relative = source.resolve().relative_to(work_dir)
-            except (ValueError, OSError):
+            if not source.resolve().is_relative_to(work_dir):
                 continue  # toolchain / sysroot header
+            # Keep the name that DWARF uses; some builds link sources into other directories.
+            relative = (source if source.is_relative_to(work_dir) else source.resolve()).relative_to(work_dir)
             if source.is_file() and str(relative) not in copied:
                 (dest / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, dest / relative)
@@ -962,10 +998,8 @@ def _widen_format_types(options: list[tuple[str, ...]]) -> list[str] | None:
 
 
 _FORTIFY_FMT_INDEX = {
-    "__printf_chk": 1,
-    "__fprintf_chk": 2,
-    "__sprintf_chk": 3,
-    "__snprintf_chk": 4,
+    checked: declaration[:declaration.index("fmt")].count(",")
+    for checked, declaration, _ in FORTIFY_ALIASES.values() if "..." in declaration
 }
 
 
@@ -1026,11 +1060,15 @@ def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary
     binary = _load_binary(binary_path)
     original_root = os.path.normpath(original_root or str(source_root))
 
-    def local(path: str) -> Path | None:
-        if path and (path == original_root or path.startswith(original_root + os.sep)):
-            mapped = source_root / os.path.relpath(path, original_root)
-            return mapped if mapped.is_file() else None
-        return None
+    def local(path: str) -> Path:
+        if not path.startswith(original_root + os.sep):
+            raise Skip("not project code (runtime / toolchain)")
+        mapped = source_root / os.path.relpath(path, original_root)
+        if mapped.suffix in {".s", ".S"}:
+            raise Skip("written in assembly")
+        if not mapped.is_file():
+            raise Skip("project source file was not saved")
+        return mapped
 
     for fn in sorted(binary.functions, key=lambda f: f.low):
         try:
@@ -1042,9 +1080,8 @@ def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary
 
 def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     unit_path = binary.cu_sources.get(fn.cu.cu_offset, "")
+    local(unit_path)
     decl_source = local(fn.decl_file)
-    if local(unit_path) is None or decl_source is None:
-        raise Skip("not project code (runtime / toolchain)")
     scope = binary.scope(fn.cu.cu_offset)
     if scope.functions[fn.name] is not fn:
         raise Skip("compiler's specialised copy of a function")
@@ -1079,7 +1116,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
                 globals_[name] = address  # e.g. stdout via copy relocation
 
     file, first, last = unit.lines(fn.name)
-    source = local(_unit_path(fn.cu.get_top_DIE(), file)) or decl_source
+    source = local(_unit_path(fn.cu.get_top_DIE(), file))
     original = "\n".join(source.read_text(errors="replace").splitlines()[first - 1:last])
     # A function the source calls but the machine code does not was inlined: keep its body in
     # the candidate rather than binding it, or the verifier sees a call the original never makes.

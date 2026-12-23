@@ -4,6 +4,7 @@ import gzip
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 from binforge.compile_log import LAUNCHER, compile_commands, install_shims, preprocess
 from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
 from binforge.verify_tasks import (
+    FORTIFY_ALIASES,
     CALLS,
     MANIFEST,
     Skip,
@@ -93,6 +95,31 @@ class CandidateTests(unittest.TestCase):
     def test_kinds_missing_from_the_python_binding(self):
         self.standalone("enum __attribute__((flag_enum)) e { A = 1, B = 2 }; int f(enum e x) { return x & B; }", "f")
         self.standalone("_Float16 half(_Float16 x) { return x / 2; }", "half")
+
+    def test_type_named_only_in_an_alignment(self):
+        source = """typedef unsigned long word; struct s { _Alignas(_Alignof(word) == 8 ? 16 : 0) int k[4]; };
+            typedef int half; struct t { int k __attribute__((aligned(sizeof(half)))); };
+            int f(struct s *s) { return s->k[0]; } int g(struct t *t) { return t->k; }"""
+        self.assertIn("word;", self.standalone(source, "f")[0])
+        self.assertIn("word;", self.standalone(source.replace("_Alignas(", '_Alignas\n# 1 "a.c"\n('), "f")[0])
+        self.assertIn("half;", self.standalone(source, "g")[0])
+
+    def test_array_size_outlives_the_initializer(self):
+        head = self.standalone("enum { N = 3, M }; static int a[N] = { M }; int f(int i) { return a[i]; }", "f", bound={"a"})[0]
+        self.assertIn("N = 3", head)
+
+    def test_pointer_difference_needs_the_struct(self):
+        source = "struct s { int a[3]; }; long f(struct s *p, struct s *q) { return p - q; } int g(struct s *p, struct s *q) { return p == q; }"
+        self.assertIn("a[3]", self.standalone(source, "f")[0])
+        self.assertNotIn("a[3]", self.standalone(source, "g")[0])
+
+    def test_attribute_order_that_only_clang_accepts(self):
+        source = """__attribute__((__nonnull__(1))) __attribute__((cold)) [[__nodiscard__]] int *f(int *);
+            __attribute__((cold)) [[__nodiscard__]] static int h(int x) { return x; }
+            __attribute__((cold)) [[__nodiscard__]] static int g(int *p) { return h(*f(p)); }"""
+        head, body, *_ = self.standalone(source, "g")
+        self.assertIn("[[__nodiscard__]] __attribute__((__nonnull__(1))) __attribute__((cold))  int *f(int *);", head)
+        self.assertNotIn("static int g", body)
 
     def test_c23_keywords(self):
         source = """static_assert(sizeof(int) == 4); bool flip(bool x); void *none(void) { return nullptr; }
@@ -210,6 +237,12 @@ class CandidateTests(unittest.TestCase):
             text = preprocess(*compile_commands(work)[str(work / "sub" / "a.c")])
         self.assertIn(b"int a = 3;", text)
 
+    def test_config_header_cannot_turn_fortify_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.c").write_text("#ifndef _FORTIFY_SOURCE\n#define _FORTIFY_SOURCE 2\n#endif\nint level = _FORTIFY_SOURCE;\n")
+            for flags in ([], ["-D_FORTIFY_SOURCE=3"]):
+                self.assertIn(b"int level = 0;", preprocess({"directory": tmp, "arguments": ["gcc", "-O2", *flags, "-c", "a.c"]}))
+
     def test_format_types(self):
         self.assertEqual(_format_types("%.8s...: %d\n", False), ["char *", "int"])
         self.assertEqual(_format_types("%*d %lu %f %%", False), ["int", "int", "unsigned long", "double"])
@@ -309,6 +342,34 @@ def extract(source: str, *flags: str, compiler: str = "gcc", output: str = "a.o"
         return tasks, skipped, _load_binary(binary)
 
 
+class FortifyTests(unittest.TestCase):
+    def test_macros_call_what_glibc_exports(self):
+        source = ""
+        for name, (_, declaration, macro) in FORTIFY_ALIASES.items():
+            given = [p for p in declaration[declaration.index("(") + 1:-2].split(", ") if not re.search(r"\b(flag|size\d)$", p)]
+            passed = ", ".join("1" if p == "..." else re.search(r"\w+$", p)[0] for p in given)
+            source += f"{declaration}\n{macro}\nvoid f_{name}({', '.join(p for p in given if p != '...')}) {{ {name}({passed}); }}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "a.so"
+            subprocess.run(["gcc", "-O2", "-w", "-fno-builtin", "-shared", "-fPIC", "-Wl,-z,defs", "-x", "c", "-", "-o", library],
+                           input=source, text=True, check=True)
+            self.assertLessEqual({checked for checked, *_ in FORTIFY_ALIASES.values()}, set(_load_binary(library).imports.values()))
+
+    def test_candidate_calls_the_checked_import(self):
+        source = """#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+char buf[8];
+__attribute__((noinline)) void say(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); }
+int main(int argc, char **argv) { memcpy(buf, argv[0], argc); say("%s", buf); return 0; }"""
+        tasks, *_ = extract(source, "-O2", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2", output="a")
+        for name, checked in (("say", "__vfprintf_chk"), ("main", "__memcpy_chk")):
+            self.assertIn(f"  {checked}: ", tasks[name]["bindings"])
+            self.assertRegex(tasks[name]["candidate"], rf"#define \w+\(.*\) {checked}\(")
+            self.assertIn(checked, tasks[name]["interfaces"])
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc")
 class BinaryFactsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_clang_globals_are_bound(self):
@@ -393,6 +454,28 @@ class RepeatedCompileTests(unittest.TestCase):
             for arguments in (("one.c", "3"), ("two.c",), ("two.c", "3")):
                 with self.assertRaises(Skip):
                     load(*arguments)
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+class LinkedSourceTests(unittest.TestCase):
+    def test_source_linked_into_another_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = (Path(tmp) / "work").resolve()
+            (work / "generic").mkdir(parents=True)
+            (work / "generic" / "a.c").write_text("int main(void) { return 0; }")
+            (work / "a.c").symlink_to("generic/a.c")
+            command = ["gcc", "-g", "a.c", "-o", "p"]
+            subprocess.run(command, cwd=work, check=True)
+            (work / "compile_commands.json").write_text(json.dumps([{"directory": str(work), "file": "a.c", "arguments": command}]))
+            saved = save_variant_sources([work / "p"], work, Path(tmp) / "saved", variant := {"name": "v", "cflags": "-g"})
+
+            def names(skipped):
+                return [t["name"] for t in extract_tasks(work / "p", saved, variant=variant, binary_rel="p", load_unit=unit_loader(saved),
+                                                         original_root=str(work), skipped=skipped)]
+            self.assertEqual(names([]), ["main"])
+            (saved / "a.c").unlink()
+            self.assertEqual(names(skipped := []), [])
+            self.assertIn("project source file was not saved", [s["reason"] for s in skipped])
 
 
 @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
