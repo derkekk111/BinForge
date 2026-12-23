@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Executor
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 import re
 from typing import Any, Iterator
@@ -84,9 +86,11 @@ def compile_probe_variant(
     extra_compiler_options: dict[str, bool],
     monitor_run_dir: str | None,
     compile_kwargs: dict[str, Any] | None = None,
+    executor: Executor | None = None,
 ) -> bool:
     kwargs = dict(compile_kwargs or {})
-    return compile_project(
+    build = partial(
+        compile_project,
         project=deepcopy(project),
         comb=comb,
         PATH=path_env,
@@ -95,6 +99,7 @@ def compile_probe_variant(
         publish_result=False,
         **kwargs,
     )
+    return executor.submit(build).result() if executor else build()
 
 
 def publish_probe_result(
@@ -131,12 +136,14 @@ def guarded_autotools_probe(
     extra_compiler_options: dict[str, bool],
     monitor_run_dir: str | None = None,
     compile_kwargs: dict[str, Any] | None = None,
+    executor: Executor | None = None,
 ) -> Iterator[AutotoolsProbeResult | None]:
     """Probe stale Autotools output and yield a usable source for this run.
 
     ``None`` means no fallback is needed and the caller should use its normal
     build path.  A result means this function already built ``comb``; the
-    selected project remains valid until the context exits.
+    selected project remains valid until the context exits.  Concurrent probes need an
+    ``executor`` of processes, because a build changes its process's environment.
     """
     stale_outputs = find_stale_autotools_outputs(project)
     if not stale_outputs or project.invoke_autoreconf:
@@ -155,6 +162,7 @@ def guarded_autotools_probe(
         extra_compiler_options,
         monitor_run_dir,
         compile_kwargs,
+        executor,
     )
     should_regenerate = False
     if not success:
@@ -166,6 +174,7 @@ def guarded_autotools_probe(
             extra_compiler_options,
             monitor_run_dir,
             compile_kwargs,
+            executor,
         )
         second_fingerprint = variant_failure_fingerprint(project, comb)
         should_regenerate = (
@@ -189,6 +198,7 @@ def guarded_autotools_probe(
                 extra_compiler_options,
                 monitor_run_dir,
                 compile_kwargs,
+                executor,
             )
             if regenerated_success:
                 selected_project = regenerated_project

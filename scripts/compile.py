@@ -6,9 +6,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import time
 import datetime
 import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
-from itertools import product
+from itertools import product, repeat
 from pathlib import Path
 from random import Random, randrange
 import yaml
@@ -276,61 +277,45 @@ def compile_projects(
         if proj.name in targets:
             projects.append(proj)
 
-    failed_projects: list[tuple[str, int, int]] = []
-    for project in projects:
+    combinations = list(product(compiler_list, arch_list, optmz_list))
+    path_env = get_env_variable("PATH")
+
+    def build(project: Project, pool: ProcessPoolExecutor) -> tuple[str, int, int]:
         logger.info(f"Project name: {project.name}")
         mkdir(project.bins_path, exist_ok=True)
         mkdir(project.log_path, exist_ok=True)
-        combinations = list(product(compiler_list, arch_list, optmz_list))
-
-        path_env = get_env_variable("PATH")
 
         t0 = time.time()
-        first_comb = combinations[0]
         with guarded_autotools_probe(
             project,
-            first_comb,
+            combinations[0],
             path_env,
             extra_compiler_options,
             monitor_run_dir,
+            executor=pool,
         ) as probe:
-            if probe is None:
-                results = parallel_execute_func(
+            remaining = combinations[1:] if probe else combinations
+            results = [probe.success] if probe else []
+            if remaining:
+                results += parallel_execute_func(
                     func=compile_project,
-                    dynamic_values_list=combinations,
+                    dynamic_values_list=remaining,
                     dynamic_arg_name="comb",
-                    max_parallel_tasks=max_parallel_tasks,
-                    project=project,
+                    executor=pool,
+                    project=probe.project if probe else project,
                     PATH=path_env,
                     extra_compiler_options=extra_compiler_options,
                     monitor_run_dir=monitor_run_dir,
                 )
-            else:
-                remaining_combinations = combinations[1:]
-                if remaining_combinations:
-                    remaining_results = parallel_execute_func(
-                        func=compile_project,
-                        dynamic_values_list=remaining_combinations,
-                        dynamic_arg_name="comb",
-                        max_parallel_tasks=max_parallel_tasks,
-                        project=probe.project,
-                        PATH=path_env,
-                        extra_compiler_options=extra_compiler_options,
-                        monitor_run_dir=monitor_run_dir,
-                    )
-                else:
-                    remaining_results = []
-                results = [probe.success, *remaining_results]
         elapsed_time = time.time() - t0
 
         failed_count = results.count(False)
         if failed_count:
             logger.error("Build variants failed. (%s: %d of %d)",
                          project.name, failed_count, len(results))
-            failed_projects.append((project.name, failed_count, len(results)))
         else:
             logger.info(f"Compiled done. ({project.name})")
-        logger.info(f"Elapsed time: {elapsed_time}")
+        logger.info(f"Elapsed time: {elapsed_time} ({project.name})")
 
         ##! log
         benchmark_dir_path = project.benchmark_dir_path
@@ -340,6 +325,19 @@ def compile_projects(
             log_file.write(f"{datetime.datetime.now()}\n")
             log_file.write(f"{config_file_path}\n")
             log_file.write(f"{elapsed_time}\n\n")
+        return project.name, failed_count, len(results)
+
+    # Variants of all projects share one pool, so small build matrices still use every worker.
+    with (ProcessPoolExecutor(max_parallel_tasks) as pool,
+          ThreadPoolExecutor(max_parallel_tasks) as threads):
+        pool.submit(int).result()  # forks the workers before any thread exists
+        try:
+            outcomes = list(threads.map(build, projects, repeat(pool)))
+        except BaseException:
+            for executor in (threads, pool):
+                executor.shutdown(wait=False, cancel_futures=True)
+            raise
+    failed_projects = [outcome for outcome in outcomes if outcome[1]]
 
     if failed_projects:
         summary = ", ".join(

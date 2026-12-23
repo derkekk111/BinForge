@@ -188,7 +188,7 @@ python scripts/compile.py --config config/examples/popcon-verify-x86_64.yaml \
   --source-mode paper --source-dataset popcon
 ```
 
-Projects build one at a time, in the config's order. Add `--shuffle` to randomize the project order, so that an interrupted build is not biased towards the first projects. The log gives the seed; `--shuffle SEED` repeats that order.
+Projects start in the config's order, and their variants share `--num-jobs` build workers. Add `--shuffle` to randomize the project order, so that an interrupted build is not biased towards the first projects. The log gives the seed; `--shuffle SEED` repeats that order.
 
 To follow a build from another shell:
 
