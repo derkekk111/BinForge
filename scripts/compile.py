@@ -10,6 +10,7 @@ from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from itertools import product
 from pathlib import Path
+from random import Random, randrange
 import yaml
 
 from binforge import config
@@ -161,6 +162,14 @@ def parse_arguments() -> argparse.Namespace:
         type=int,
         default=int(config.NUM_JOBS),
         help="Maximum concurrent build variants, capped at 32 (default: config NUM_JOBS)"
+    )
+    parser.add_argument(
+        "--shuffle",
+        type=int,
+        nargs="?",
+        const=randrange(2**32),
+        metavar="SEED",
+        help="Build projects in random order; the seed is logged"
     )
     parser.add_argument(
         "--config",
@@ -435,6 +444,12 @@ def load_build_config(cfg, targets: list[str], base_path: str) -> list[Project]:
     return projects
 
 
+def shuffle_projects(cfg: dict[str, Any], seed: int) -> None:
+    logger.info("Project order: --shuffle %d", seed)
+    Random(seed).shuffle(cfg["targets"])
+    cfg["projects"] = {name: cfg["projects"][name] for name in cfg["targets"] if name in cfg["projects"]} | cfg["projects"]
+
+
 def main() -> None:
     args = parse_arguments()
     if args.build and args.num_jobs < 1:
@@ -453,6 +468,8 @@ def main() -> None:
     cfg = load_yaml(args.config)
 
     validate_structure(cfg)
+    if args.shuffle is not None:
+        shuffle_projects(cfg, args.shuffle)
 
     _, combine = configured_compiler_options(cfg["build"])
     if combine and args.build and not args.auto_resolve and not args.build_deps:

@@ -15,7 +15,7 @@ from binforge.compiler_options import compiler_option_sets, option_set_slug
 from binforge.utils import load_yaml
 from binforge.build_monitor_state import read_json
 from scripts.compile import (compile_projects, load_build_config, parse_arguments,
-                             run_option_combinations, validate_structure)
+                             run_option_combinations, shuffle_projects, validate_structure)
 
 
 class CompileConfigTests(unittest.TestCase):
@@ -91,6 +91,27 @@ class CompileConfigTests(unittest.TestCase):
         self.assertEqual([call.kwargs["project"].name
                           for call in run.call_args_list],
                          ["hello", "second"])
+
+    def test_shuffle_changes_project_build_order(self):
+        with mock.patch("sys.argv", ["compile.py", "--config", "c", "--shuffle"]):
+            self.assertIsInstance(parse_arguments().shuffle, int)
+        names = [f"p{i}" for i in range(12)]
+
+        def order(seed):
+            cfg = load_yaml(self.config_path) | {"targets": names.copy(), "projects": dict.fromkeys(["dep", *names])}
+            shuffle_projects(cfg, seed)
+            projects = load_build_config(cfg, cfg["targets"], str(self.root))
+            self.assertIn("dep", [project.name for project in projects])
+            with mock.patch("scripts.compile.parallel_execute_func", return_value=[True]) as run:
+                compile_projects(projects, cfg["targets"], str(self.config_path), num_jobs=2)
+            built = [call.kwargs["project"].name for call in run.call_args_list]
+            self.assertEqual(built, cfg["targets"])
+            return built
+
+        self.assertEqual(sorted(order(1)), sorted(names))
+        self.assertEqual(order(1), order(1))
+        self.assertNotEqual(order(1), order(2))
+        self.assertNotEqual(order(1), names)
 
     def test_num_jobs_must_be_positive(self):
         project = Project("hello", str(self.root))
