@@ -26,10 +26,12 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, cached_property, lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
@@ -431,6 +433,14 @@ class Global:
     type: str
     decl_file: str
     decl_line: int
+    cu_offset: int
+    external: bool
+
+
+class Scope(NamedTuple):
+    """What the names in one source file refer to."""
+    functions: dict[str, Function]
+    globals: dict[str, Global]
 
 
 @dataclass
@@ -438,15 +448,34 @@ class Binary:
     path: Path
     elf: ELFFile
     e_type: str
-    functions: dict[str, Function] = field(default_factory=dict)
-    globals: dict[str, Global] = field(default_factory=dict)
+    functions: list[Function] = field(default_factory=list)
+    globals: list[Global] = field(default_factory=list)
     symbols: dict[int, str] = field(default_factory=dict)  # file address -> name
-    addresses: dict[str, int] = field(default_factory=dict)  # name -> file address
+    named: set[tuple[str, int]] = field(default_factory=set)  # every (symbol, file address)
     imports: dict[int, str] = field(default_factory=dict)  # PLT stub -> import name
     cu_sources: dict[int, str] = field(default_factory=dict)  # cu offset -> main source path
 
     def rebase(self, address: int) -> int:
         return address + ANGR_BASE if self.e_type == "ET_DYN" and address < ANGR_BASE else address
+
+    def scope(self, cu_offset: int) -> Scope:
+        """Static names differ between files, so a file sees its own names, then external ones."""
+        if cu_offset not in self._scopes:
+            # gcc's specialised copies (f.constprop.0) are also called f in DWARF; prefer the real f.
+            functions = sorted(self.functions, key=lambda f: (f.cu.cu_offset == cu_offset, (f.name, f.low) in self.named))
+            variables = sorted(self.globals, key=lambda g: g.cu_offset == cu_offset)
+            self._scopes[cu_offset] = Scope(
+                {f.name: f for f in functions if f.external or f.cu.cu_offset == cu_offset},
+                {g.name: g for g in variables if g.external or g.cu_offset == cu_offset})
+        return self._scopes[cu_offset]
+
+    @cached_property
+    def _scopes(self) -> dict[int, Scope]:
+        return {}
+
+    @cached_property
+    def repeated_names(self) -> set[str]:
+        return {name for name, count in Counter(f.name for f in self.functions).items() if count > 1}
 
     @cached_property
     def digest(self) -> str:
@@ -479,7 +508,7 @@ def _load_binary(path: Path) -> Binary:
         for sym in section.iter_symbols() if section is not None else ():
             if sym.name and sym["st_value"] and sym["st_info"]["type"] in ("STT_FUNC", "STT_OBJECT"):
                 binary.symbols.setdefault(sym["st_value"], sym.name)
-                binary.addresses.setdefault(sym.name, sym["st_value"])
+                binary.named.add((sym.name, sym["st_value"]))
     binary.imports = _plt_stubs(elf)
     dwarf = elf.get_dwarf_info()
     for cu in dwarf.iter_CUs():
@@ -508,7 +537,7 @@ def _load_binary(path: Path) -> Binary:
                     if key in spec.attributes:
                         spec = spec.get_DIE_from_attribute(key)
                 file, line = decl(spec)
-                binary.functions[name] = Function(name, spec, cu, low, high, file, line, "DW_AT_external" in spec.attributes)
+                binary.functions.append(Function(name, spec, cu, low, high, file, line, "DW_AT_external" in spec.attributes))
             elif die.tag == "DW_TAG_variable":
                 location = die.attributes.get("DW_AT_location")
                 if location is None or not isinstance(location.value, list) or len(location.value) != 9 or location.value[0] != 0x03:
@@ -520,7 +549,8 @@ def _load_binary(path: Path) -> Binary:
                     type_text = c_decl(_type(spec), name)
                 except Skip:
                     type_text = ""
-                binary.globals[name] = Global(name, address, _type_size(_type(spec)) or 1, type_text, file, line)
+                binary.globals.append(Global(name, address, _type_size(_type(spec)) or 1, type_text, file, line,
+                                             cu.cu_offset, "DW_AT_external" in spec.attributes))
     return binary
 
 
@@ -574,6 +604,7 @@ for _full, _aliases in {
 @dataclass
 class CodeFacts:
     calls: list[tuple[str, dict[int, int]]] = field(default_factory=list)  # (callee, {arg: rodata addr})
+    targets: dict[str, set[int]] = field(default_factory=dict)  # callee -> addresses called
     referenced: set[int] = field(default_factory=set)  # data / function addresses used
     indirect_calls: int = 0
     floating_point: bool = False
@@ -625,6 +656,7 @@ def analyze_code(binary: Binary, fn: Function) -> CodeFacts:
             if name is None:
                 facts.indirect_calls += 1
             else:
+                facts.targets.setdefault(name, set()).add(target)
                 facts.calls.append((name, {i: tracked[r] for i, r in enumerate(ARG_REGS) if r in tracked}))
                 if name == "__stack_chk_fail":
                     facts.stack_protector = True
@@ -918,7 +950,7 @@ def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary
             return mapped if mapped.is_file() else None
         return None
 
-    for fn in sorted(binary.functions.values(), key=lambda f: f.low):
+    for fn in sorted(binary.functions, key=lambda f: f.low):
         try:
             yield _task(binary, fn, local, variant, binary_rel, load_unit)
         except (Skip, Unsupported) as reason:
@@ -931,26 +963,32 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     decl_source = local(fn.decl_file)
     if local(unit_path) is None or decl_source is None:
         raise Skip("not project code (runtime / toolchain)")
+    scope = binary.scope(fn.cu.cu_offset)
+    if scope.functions[fn.name] is not fn:
+        raise Skip("compiler's specialised copy of a function")
     unit = load_unit(unit_path)
     facts = analyze_code(binary, fn)
-    global_by_addr = sorted(binary.globals.values(), key=lambda g: g.address)
+    global_by_addr = sorted(scope.globals.values(), key=lambda g: g.address)
 
     callees: dict[str, int] = {}
     globals_: dict[str, int] = {}
     global_types: dict[str, dict] = {}
-    for name, _args in facts.calls:
-        callees[name] = next((a for a, n in binary.imports.items() if n == name), binary.addresses.get(name))
+    for name, targets in facts.targets.items():
+        if name in scope.functions and targets != {scope.functions[name].low} or \
+                len(targets) > 1 and not targets <= binary.imports.keys():
+            raise Skip("call to a function whose name is ambiguous")
+        callees[name] = min(targets)
     for address in facts.referenced:
-        if address in binary.symbols and binary.symbols[address] in binary.functions:
-            callees[binary.symbols[address]] = address  # function pointer taken
+        name = binary.symbols.get(address)
+        if name in scope.functions and scope.functions[name].low == address:
+            callees[name] = address  # function pointer taken
             continue
         for g in global_by_addr:
             if g.address <= address < g.address + g.size:
                 globals_[g.name] = g.address
                 break
         else:
-            name = binary.symbols.get(address)
-            if name and name not in binary.functions:
+            if name and name not in scope.functions and name not in scope.globals:
                 globals_[name] = address  # e.g. stdout via copy relocation
 
     file, first, last = unit.lines(fn.name)
@@ -967,29 +1005,29 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
             if name in unit.functions:
                 kept.add(name)
                 pending.append(name)
-            elif name in binary.functions:
-                callees[name] = binary.functions[name].low
-        for name in variables & binary.globals.keys():
-            globals_.setdefault(name, binary.globals[name].address)
+            elif name in scope.functions:
+                callees[name] = scope.functions[name].low
+        for name in variables & scope.globals.keys():
+            globals_.setdefault(name, scope.globals[name].address)
     callees.pop(fn.name, None)
     declarations, definitions, declared, variables = unit.standalone(
-        fn.name, binary.functions.keys() - kept, binary.globals.keys())
-    for name in declared & binary.functions.keys() - callees.keys():
-        callees[name] = binary.functions[name].low  # only a table the function uses names it
-    for name in variables & binary.globals.keys():
-        globals_.setdefault(name, binary.globals[name].address)
+        fn.name, scope.functions.keys() - kept, scope.globals.keys())
+    for name in declared & scope.functions.keys() - callees.keys():
+        callees[name] = scope.functions[name].low  # only a table the function uses names it
+    for name in variables & scope.globals.keys():
+        globals_.setdefault(name, scope.globals[name].address)
     candidate = declarations + CALLS + definitions
     # Match candidate spellings to PLT imports (atoi→strtol, printf→__printf_chk, …).
     candidate = reconcile_candidate_imports(candidate, callees, binary)
     if error := compile_error(candidate):
         raise Skip(f"candidate does not compile: {error}")
     for name in globals_:
-        if name in binary.globals:
-            g = binary.globals[name]
+        if name in scope.globals:
+            g = scope.globals[name]
             global_types[name] = {"type": g.type, "size": g.size}
 
     interfaces: dict = {"original_prototype": prototype(fn.die, fn.name)}
-    imports = [n for n in callees if n not in binary.functions]
+    imports = [n for n in callees if n not in scope.functions]
     callee_protos = {name: text for name in imports if (text := unit.prototype(name))}
     for name in imports:
         if name in ALIAS_DECLARATIONS:
@@ -997,9 +1035,9 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     callee_interfaces: dict[str, dict] = {}
     memory: dict[str, dict[int, int]] = {}
     for name in sorted(callees):
-        if name in binary.functions:
+        if name in scope.functions:
             try:
-                callee_interfaces[name] = {"prototype": prototype(binary.functions[name].die, name)}
+                callee_interfaces[name] = {"prototype": prototype(scope.functions[name].die, name)}
             except Skip:
                 pass
             continue
@@ -1031,6 +1069,8 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     unprototyped = sorted(set(imports) - set(callee_protos))
     is_variadic = any(c.tag == "DW_TAG_unspecified_parameters" for c in fn.die.iter_children())
     task_id = f"{variant.get('name', '')}-{Path(binary_rel).name}-{fn.name}".lstrip("-")
+    if fn.name in binary.repeated_names:
+        task_id += f"-{fn.low:#x}"
     return {
         "task_id": task_id,
         "split": variant.get("name", ""),

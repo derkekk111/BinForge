@@ -21,8 +21,11 @@ from binforge.verify_tasks import (
     code_generation_flags,
     compile_error,
     dedupe,
+    extract_tasks,
     read_tasks,
     reconcile_candidate_imports,
+    save_variant_sources,
+    unit_loader,
     write_tasks,
 )
 from scripts.extract_verify_tasks import collect
@@ -211,6 +214,40 @@ class DemoPipelineTests(unittest.TestCase):
         main = tasks["O0_nopie-stats_demo-main"]
         self.assertIn("memory_ranges", main["interfaces"])
         self.assertIn("-g", main["variant"]["cflags"].split())
+
+
+class SameNameTests(unittest.TestCase):
+    def test_static_names_resolve_within_their_file(self):
+        source = """static int state[4] = {{{0}}}; __attribute__((noinline)) static int step(int x) {{ state[x & 3] += {0}; return state[{0}]; }}
+            int run_{0}(int x) {{ return step(x) + {0}; }}"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bins = Path(tmp) / "work", Path(tmp) / "bins"
+            work.mkdir(), bins.mkdir()
+            names = ["a.c", "b.c", "main.c"]
+            for text, name in zip((source.format(1), source.format(2), "int run_1(int), run_2(int); int main(int c, char **v) { return run_1(c) + run_2(c); }"), names):
+                (work / name).write_text(text)
+            for opt in ("-O0", "-O2"):
+                binary = bins / f"p{opt}"
+                flags = ["gcc", "-g", opt, "-no-pie", "-fno-pie"]
+                subprocess.run([*flags, *names, "-o", str(binary)], cwd=work, check=True)
+                (work / "compile_commands.json").write_text(json.dumps(
+                    [{"directory": str(work), "file": n, "arguments": [*flags, "-c", n]} for n in names]))
+                saved = save_variant_sources([binary], work, Path(tmp) / f"saved{opt}",
+                                             variant := {"name": "v", "cflags": f"-g {opt}"})
+                skipped = []
+                tasks = {(t["name"], Path(t["source_file"]).name): t for t in extract_tasks(
+                    binary, saved, variant=variant, binary_rel="p", load_unit=unit_loader(saved),
+                    original_root=str(work.resolve()), skipped=skipped)}
+                self.assertEqual([s for s in skipped if "toolchain" not in s["reason"]], [])
+                step = {f: tasks["step", f]["function_address"] for f in names[:2]}
+                self.assertNotEqual(step["a.c"], step["b.c"])
+                self.assertEqual(len({t["task_id"] for t in tasks.values()}), len(tasks))
+                variables = set()
+                for number, f in enumerate(names[:2], 1):
+                    self.assertIn(f'step: "{step[f]}"', tasks[f"run_{number}", f]["bindings"])
+                    variables.add(tasks["step", f]["bindings"])
+                    self.assertIn(f"+= {number}", tasks["step", f]["candidate"])
+                self.assertEqual(len(variables), 2)
 
 
 class DatasetCollectTests(unittest.TestCase):
