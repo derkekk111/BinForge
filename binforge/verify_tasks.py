@@ -28,7 +28,7 @@ import shutil
 import subprocess
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import cache, cached_property, lru_cache
 from pathlib import Path
 
 import yaml
@@ -37,7 +37,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
 from elftools.elf.elffile import ELFFile
 
 from binforge.compile_log import compile_commands, preprocess
-from binforge.source_unit import SourceUnit, Unsupported
+from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
 
 ANGR_BASE = 0x400000
 MANIFEST = "verify_manifest.json"
@@ -171,17 +171,17 @@ def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, s
     return units
 
 
-def unit_loader(saved: Path) -> Callable[[str], SourceUnit]:
-    """Parse saved units on demand; a parsed unit is large, so only the last few are kept."""
+def unit_loader(saved: Path) -> Callable[[str], RememberedUnit]:
+    """Saved units by DWARF path. Only the last few stay parsed."""
     units = json.loads((saved / MANIFEST).read_text()).get("units", {})
 
     @lru_cache(maxsize=2)
-    def load(path: str) -> SourceUnit:
+    def parse(path: str) -> SourceUnit:
         if path not in units:
             raise Skip("no preprocessed source for this file")
         return SourceUnit(gzip.decompress((saved / units[path]).read_bytes()))
 
-    return load
+    return cache(lambda path: RememberedUnit(lambda: parse(path)))
 
 
 def variant_binaries(base: Path, manifest: dict) -> list[Path]:
@@ -447,6 +447,10 @@ class Binary:
 
     def rebase(self, address: int) -> int:
         return address + ANGR_BASE if self.e_type == "ET_DYN" and address < ANGR_BASE else address
+
+    @cached_property
+    def digest(self) -> str:
+        return hashlib.sha256(self.path.read_bytes()).hexdigest()
 
     @cached_property
     def _sections(self) -> list:
@@ -898,7 +902,7 @@ def _yaml_map(title: str, items: dict[str, int]) -> str:
 
 
 def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary_rel: str,
-                  load_unit: Callable[[str], SourceUnit], original_root: str | None = None,
+                  load_unit: Callable[[str], RememberedUnit], original_root: str | None = None,
                   skipped: list | None = None) -> Iterator[dict]:
     """Tasks for every out-of-line project function in ``binary_path``.
 
@@ -968,11 +972,11 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
         for name in variables & binary.globals.keys():
             globals_.setdefault(name, binary.globals[name].address)
     callees.pop(fn.name, None)
-    declarations, definitions, declared, externs = unit.standalone(
-        fn.name, set(binary.functions) - kept, set(binary.globals))
+    declarations, definitions, declared, variables = unit.standalone(
+        fn.name, binary.functions.keys() - kept, binary.globals.keys())
     for name in declared & binary.functions.keys() - callees.keys():
         callees[name] = binary.functions[name].low  # only a table the function uses names it
-    for name in externs:
+    for name in variables & binary.globals.keys():
         globals_.setdefault(name, binary.globals[name].address)
     candidate = declarations + CALLS + definitions
     # Match candidate spellings to PLT imports (atoi→strtol, printf→__printf_chk, …).
@@ -1031,7 +1035,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
         "task_id": task_id,
         "split": variant.get("name", ""),
         "repo": variant.get("project", ""),
-        "binary_hash": hashlib.sha256(binary.path.read_bytes()).hexdigest(),
+        "binary_hash": binary.digest,
         "binary_path": binary_rel,
         "e_type": binary.e_type,
         "name": fn.name,

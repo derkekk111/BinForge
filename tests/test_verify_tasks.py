@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from binforge.compile_log import compile_commands, install_shims, preprocess
-from binforge.source_unit import SourceUnit
+from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
 from binforge.verify_tasks import (
     CALLS,
     MANIFEST,
@@ -70,13 +70,14 @@ class CandidateTests(unittest.TestCase):
             int is_two(outer_t *o) {{ return o->kind == C2; }}
             struct inner *pass(struct outer *o, struct inner *i) {{ return o ? i : 0; }}
             unsigned long size(void) {{ return sizeof(struct inner); }}
+            typedef struct inner inner_t; unsigned long size_t_(void) {{ return sizeof(inner_t); }}
             struct inner *next(struct inner *i) {{ return i + 1; }}"""
         head, _, _, _ = self.standalone(source, "is_two")
         self.assertIn("{ C0 = 0, C2 = 2, C99 = 99 }", head)
         self.assertIn("kind", head)
         self.assertNotIn("deep", head)
         self.assertNotIn("kind", self.standalone(source, "pass")[0])
-        for name in ("size", "next"):
+        for name in ("size", "size_t_", "next"):
             self.assertIn("deep", self.standalone(source, name)[0])
 
     def test_extern_array_keeps_its_length(self):
@@ -94,6 +95,33 @@ class CandidateTests(unittest.TestCase):
     def test_deallocator_attribute_is_dropped(self):
         source = "void drop(void *); void *make(int) __attribute__((malloc)) __attribute__((malloc(drop, 1))); void *f(void) { return make(1); }"
         self.assertNotIn("drop", self.standalone(source, "f")[0])
+
+    def test_remembered_unit_parses_once_per_question(self):
+        parses = []
+        source = "int g; static int h(void) { return 1; } int f(void) { return g + h(); }"
+        remembered = RememberedUnit(lambda: parses.append(1) or unit(source))
+        first = remembered.standalone("f", {"f", "h", "elsewhere"}, {"g"})
+        count = len(parses)
+        self.assertEqual(remembered.standalone("f", dict.fromkeys("fh").keys(), {"g", "other"}), first)
+        self.assertEqual(len(parses), count)
+        self.assertNotEqual(remembered.standalone("f", {"f"}, {"g"})[:2], first[:2])  # h inlined
+        for _ in range(2):
+            with self.assertRaises(Unsupported):
+                remembered.lines("missing")
+
+    def test_all_globals_of_one_statement_become_extern(self):
+        head, _, _, variables = self.standalone(
+            "static int a = 1, *b = &a, c[] = {1, 2}; int f(void) { return a + *b + c[0]; }", "f", (), {"a", "b", "c"})
+        self.assertIn("extern int a, *b, c[2];", head)
+        self.assertEqual(variables, {"a", "b", "c"})
+
+    def test_type_defined_in_return_type(self):
+        source = """static enum { okay, bogus } check(int x) { return x ? bogus : okay; }
+            static int next(void) { static int n[2] = {1, 2}; return n[0]; }
+            int f(int x) { return check(x) == bogus ? next() : 0; }"""
+        for out_of_line in ({"check", "next"}, {"next"}, set()):
+            _, _, declared, _ = self.standalone(source, "f", out_of_line)
+            self.assertEqual(declared, out_of_line)
 
     def test_portable_prototypes(self):
         u = unit("typedef struct s S; enum e {A}; char *f(const S *p, enum e k, const char *const *v, ...); void g(void); struct t {int x;} h(void);")

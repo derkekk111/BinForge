@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Set
 from functools import cached_property
 
 from clang.cindex import CursorKind as K
-from clang.cindex import Index, TranslationUnitLoadError
+from clang.cindex import Index, StorageClass, TranslationUnitLoadError
 from clang.cindex import TypeKind as T
 
 TAGS = {K.STRUCT_DECL, K.UNION_DECL, K.ENUM_DECL}
@@ -29,6 +29,14 @@ class Unsupported(Exception):
     """The function cannot be expressed as standalone C; the message is the reason."""
 
 
+def _record(t) -> int | None:
+    """Location of the struct or union that ``t`` is, or is an array of."""
+    t = t.get_canonical()
+    while t.kind in ARRAYS:
+        t = t.element_type.get_canonical()
+    return t.get_declaration().location.offset if t.kind == T.RECORD else None
+
+
 def _layout(cursor) -> int | None:
     """Location of the struct or union whose layout ``cursor`` depends on."""
     if cursor.kind == K.TYPE_REF:  # naming a type is not using its layout
@@ -38,9 +46,7 @@ def _layout(cursor) -> int | None:
         t = t.get_result().get_canonical()
     if cursor.kind in POINTER_ARITHMETIC and t.kind == T.POINTER:
         t = t.get_pointee().get_canonical()
-    while t.kind in ARRAYS:
-        t = t.element_type.get_canonical()
-    return t.get_declaration().location.offset if t.kind == T.RECORD else None
+    return _record(t)
 
 
 def _portable(t, name: str = "") -> str:
@@ -72,7 +78,7 @@ class _Chunk:
 
     @cached_property
     def body(self):
-        c = self.cursors[0]
+        c = self.cursors[-1]  # after any type defined in the return type
         return next((k for k in c.get_children() if k.kind == K.COMPOUND_STMT), None) if c.kind == K.FUNCTION_DECL else None
 
     @cached_property
@@ -125,7 +131,7 @@ class _Chunk:
                 if (offset := _layout(c)) is not None:
                     found.add((offset, True))
                 if c.kind.is_expression() and c.kind != K.CSTYLE_CAST_EXPR:  # sizeof, offsetof
-                    found |= {(k.referenced.location.offset, True) for k in children if k.kind == K.TYPE_REF and k.referenced}
+                    found |= {(offset, True) for k in children if k.kind == K.TYPE_REF and (offset := _record(k.type)) is not None}
                 stack += children
         return self._references[key]
 
@@ -154,7 +160,7 @@ class _Chunk:
     def prototype(self, external: bool = True) -> str:
         head = self.text(self.start, self.body.extent.start.offset)
         if ";" in head:  # K&R parameter list
-            c = self.cursors[0]
+            c = self.cursors[-1]
             return f"{'' if external or c.storage_class.name != 'STATIC' else 'static '}{c.result_type.spelling} {c.spelling}();"
         return (FORCED_INLINE.sub("", STORAGE.sub("", head)) if external else head).rstrip() + ";"
 
@@ -162,15 +168,23 @@ class _Chunk:
         """A bodyless declaration; ``exported`` functions are not static in the candidate."""
         return STORAGE.sub("", self.statement) if self.cursors[-1].spelling in exported else self.statement
 
+    @cached_property
+    def variables(self) -> list:
+        return [c for c in self.cursors if c.kind == K.VAR_DECL]
+
     def extern(self) -> str:
-        c = self.cursors[-1]
-        value = next((k for k in c.get_children() if k.kind.is_expression()
-                      and b"=" in self.data[self.start:k.extent.start.offset]), None)
-        text = self.statement if value is None else \
-            self.text(self.start, self.data.rindex(b"=", self.start, value.extent.start.offset)).rstrip() + ";"
-        text = STORAGE.sub("", text)
-        if c.type.kind == T.CONSTANTARRAY:  # sizeof still has to work without the initializer
-            text = re.sub(rf"(\b{re.escape(c.spelling)}\s*)\[\s*\]", rf"\g<1>[{c.type.element_count}]", text, count=1)
+        pieces, position = [], self.start
+        for c in self.variables:  # one statement can define several, each with an initializer
+            for value in (k for k in c.get_children() if k.kind.is_expression()):
+                equals = self.data.rfind(b"=", max(position, c.location.offset), value.extent.start.offset)
+                if equals >= 0:
+                    pieces.append(self.text(position, equals).rstrip())
+                    position = value.extent.end.offset
+        pieces.append(self.text(position, self.data.index(b";", self.end) + 1).lstrip() if pieces else self.statement)
+        text = STORAGE.sub("", "".join(pieces))
+        for c in self.variables:
+            if c.type.kind == T.CONSTANTARRAY:  # sizeof still has to work without the initializer
+                text = re.sub(rf"(\b{re.escape(c.spelling)}\s*)\[\s*\]", rf"\g<1>[{c.type.element_count}]", text, count=1)
         return text if text.lstrip().startswith("extern") else "extern " + text
 
     def exported(self) -> str:
@@ -194,6 +208,7 @@ class SourceUnit:
         self.functions: dict[str, int] = {}
         self._declared: dict[str, object] = {}
         self._globals: dict[int, str] = {}
+        self.variables: set[str] = set()  # defined here, not merely declared extern
         for c in tu.cursor.get_children():
             if not c.location.file:
                 continue
@@ -206,6 +221,8 @@ class SourceUnit:
                 self._tags.setdefault(c.get_usr(), set()).add(index)
             elif c.kind == K.VAR_DECL:
                 self._globals[c.location.offset] = c.spelling
+                if c.storage_class != StorageClass.EXTERN:
+                    self.variables.add(c.spelling)
             elif c.kind == K.FUNCTION_DECL:
                 self._declared[c.spelling] = c
                 if c.is_definition():
@@ -263,24 +280,23 @@ class SourceUnit:
         except Unsupported:
             return None
 
-    def standalone(self, target: str, out_of_line: set[str], bound: set[str]) -> tuple[str, str, set[str], set[str]]:
+    def standalone(self, target: str, out_of_line: Set[str], bound: Set[str]) -> tuple[str, str, set[str], set[str]]:
         """C that compiles alone and defines ``target``.
 
         ``out_of_line`` functions become prototypes and ``bound`` globals become extern.
-        Returns declarations, function definitions, and the names of the functions and globals
-        that are only declared.
+        Only names this file defines matter in either set. Returns declarations, function
+        definitions, the names of the functions only declared, and the names of all globals.
         """
         root = self._definition(target)
         needed: dict[int, bool] = {}  # chunk -> contents needed
         used: set[int] = set()
-        externs: set[str] = set()
         stack = [(self.functions[target], True)]
 
         def external(chunk: _Chunk) -> bool:
             return chunk is not root and chunk.body is not None and chunk.cursors[-1].spelling in out_of_line
 
         def extern(chunk: _Chunk) -> bool:
-            return chunk.cursors[-1].kind == K.VAR_DECL and chunk.cursors[-1].spelling in bound
+            return any(c.spelling in bound for c in chunk.variables)
 
         while stack:
             index, contents = stack.pop()
@@ -304,8 +320,8 @@ class SourceUnit:
             yield from ((m.start(), m.group().decode()) for m in PACK.finditer(self.data))
             for index, contents in needed.items():
                 chunk = self._chunks[index]
-                if extern(chunk):
-                    externs.add(chunk.cursors[-1].spelling)
+                if chunk.body and chunk.tag and not external(chunk):
+                    continue  # its definition defines the type, which a prototype would repeat
                 yield chunk.start, (
                     chunk.prototype(chunk is root or external(chunk)) if chunk.body
                     else chunk.declaration(out_of_line | {target}) if chunk.cursors[-1].kind == K.FUNCTION_DECL
@@ -320,5 +336,48 @@ class SourceUnit:
         defined = [self._chunks[i] for i in sorted(needed) if self._chunks[i].body and not external(self._chunks[i])]
         head = DEALLOCATOR.sub(r"\1", join(text for _, text in sorted(declarations())))
         body = join(c.exported() if c is root else c.text(c.start, c.end) for c in defined)
-        declared = {c.spelling for i in needed for c in self._chunks[i].cursors if c.kind == K.FUNCTION_DECL}
-        return head, body, declared - {c.cursors[-1].spelling for c in defined}, externs
+        declared, variables = ({c.spelling for i in needed for c in self._chunks[i].cursors if c.kind == kind}
+                               for kind in (K.FUNCTION_DECL, K.VAR_DECL))
+        return head, body, declared - {c.cursors[-1].spelling for c in defined}, variables
+
+
+class RememberedUnit:
+    """A ``SourceUnit`` that is parsed only for questions not asked before.
+
+    Programs of one project share most of their files, but a parsed unit is too large to keep.
+    """
+
+    def __init__(self, parse: Callable[[], SourceUnit]):
+        self._parse = parse
+        self._answers: dict[tuple, object] = {}
+
+    def _ask(self, method: str, *args):
+        key = method, *args
+        if key not in self._answers:
+            try:
+                self._answers[key] = getattr(self._parse(), method)(*args)
+            except Unsupported as error:
+                self._answers[key] = Unsupported(*error.args)  # without the traceback, which holds the unit
+        if isinstance(answer := self._answers[key], Unsupported):
+            raise Unsupported(*answer.args)
+        return answer
+
+    @cached_property
+    def functions(self) -> frozenset[str]:
+        return frozenset(self._parse().functions)
+
+    @cached_property
+    def variables(self) -> frozenset[str]:
+        return frozenset(self._parse().variables)
+
+    def uses(self, name: str) -> tuple[set[str], set[str]]:
+        return self._ask("uses", name)
+
+    def lines(self, name: str) -> tuple[str, int, int]:
+        return self._ask("lines", name)
+
+    def prototype(self, name: str) -> str | None:
+        return self._ask("prototype", name)
+
+    def standalone(self, target: str, out_of_line: Set[str], bound: Set[str]) -> tuple[str, str, set[str], set[str]]:
+        return self._ask("standalone", target, frozenset(self.functions & out_of_line), frozenset(self.variables & bound))
