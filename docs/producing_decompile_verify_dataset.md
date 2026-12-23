@@ -104,7 +104,7 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-Activate `bfenv` in every new shell before the Python commands below. `requirements.txt` includes `pyelftools`, `capstone` and `libclang`, which the extractor uses. It also needs `gcc`: a function whose candidate does not compile with the verifier's flags is listed in `skipped.json` instead.
+Activate `bfenv` in every new shell before the Python commands below. `requirements.txt` includes `pyelftools`, `capstone` and `libclang`, which the extractor uses. It checks that every candidate compiles, using the clang that built the binary for clang variants and the system `gcc` for the rest; a function whose candidate does not compile is listed in `skipped.json` instead. The verifier must compile clang tasks with clang too, because their candidates can contain definitions from clang's own headers.
 
 On a small VM, cap parallelism before the first compile (the default config asks for 32 jobs):
 

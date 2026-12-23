@@ -42,6 +42,7 @@ from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
 
 from binforge.compile_log import UNIT_ID, compile_commands, distinct_sources
+from binforge.config import CLANG_DIR_PATH
 from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
 
 ANGR_BASE = 0x400000
@@ -49,8 +50,8 @@ MANIFEST = "verify_manifest.json"
 TASKS = "tasks.json"
 SKIPPED = "skipped.json"
 UNITS = "units"
-# What the verifier compiles candidates with.
-CANDIDATE_CC = ["gcc", "-O2", "-fno-builtin", "-w", "-x", "c", "-fsyntax-only", "-"]
+# How the verifier compiles candidates.
+CANDIDATE_FLAGS = ["-O2", "-fno-builtin", "-w", "-x", "c", "-c", "-o", os.devnull, "-"]
 
 BASE, POINTER, ARRAY, TYPEDEF = "DW_TAG_base_type", "DW_TAG_pointer_type", "DW_TAG_array_type", "DW_TAG_typedef"
 STRUCT, UNION, ENUM, SUBROUTINE = "DW_TAG_structure_type", "DW_TAG_union_type", "DW_TAG_enumeration_type", "DW_TAG_subroutine_type"
@@ -873,18 +874,26 @@ def _source_format_types(source: str, name: str) -> list[str] | None:
 CALLS = "/* definitions */\n"
 
 
-_COMPILE_ERRORS: dict[bytes, str | None] = {}  # programs of one project share most candidates
+_COMPILE_ERRORS: dict[tuple[str, bytes], str | None] = {}  # programs of one project share most candidates
 
 
-def compile_error(candidate: str) -> str | None:
-    """First error the verifier's compiler reports for a candidate, if any."""
+def candidate_compiler(variant: dict) -> str:
+    """The clang that built the variant, whose own headers gcc may reject, or else gcc."""
+    name = variant.get("compiler", "")
+    return os.path.join(CLANG_DIR_PATH, name, "bin", "clang") if name.startswith("clang-") else "gcc"
+
+
+def compile_error(candidate: str, compiler: str = "gcc") -> str | None:
+    """First error ``compiler`` reports for a candidate, if any."""
     source = candidate.encode(errors="replace")
-    digest = hashlib.sha256(source).digest()
-    if digest not in _COMPILE_ERRORS:
-        result = subprocess.run(CANDIDATE_CC, input=source, capture_output=True)
-        errors = re.findall(r"error: (.*)", result.stderr.decode(errors="replace"))
-        _COMPILE_ERRORS[digest] = None if result.returncode == 0 else (errors or ["unknown error"])[0]
-    return _COMPILE_ERRORS[digest]
+    key = compiler, hashlib.sha256(source).digest()
+    if key not in _COMPILE_ERRORS:
+        result = subprocess.run([compiler, *CANDIDATE_FLAGS], input=source, capture_output=True)
+        errors = re.findall(r"[Ee]rror: (.*)", result.stderr.decode(errors="replace"))
+        if result.returncode and not errors:
+            raise RuntimeError(f"{compiler} does not work: {result.stderr.decode(errors='replace').strip()}")
+        _COMPILE_ERRORS[key] = errors[0] if result.returncode else None
+    return _COMPILE_ERRORS[key]
 
 
 def _import_addrs(binary) -> dict[str, int]:
@@ -1143,7 +1152,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     candidate = declarations + CALLS + definitions
     # Match candidate spellings to PLT imports (atoi→strtol, printf→__printf_chk, …).
     candidate = reconcile_candidate_imports(candidate, callees, binary)
-    if error := compile_error(candidate):
+    if error := compile_error(candidate, candidate_compiler(variant)):
         raise Skip(f"candidate does not compile: {error}")
     for name in globals_:
         if name in scope.globals:

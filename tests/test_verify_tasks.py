@@ -24,6 +24,7 @@ from binforge.verify_tasks import (
     _source_format_types,
     _widen_format_types,
     code_generation_flags,
+    candidate_compiler,
     compile_error,
     dedupe,
     extract_tasks,
@@ -120,6 +121,22 @@ class CandidateTests(unittest.TestCase):
         head, body, *_ = self.standalone(source, "g")
         self.assertIn("[[__nodiscard__]] __attribute__((__nonnull__(1))) __attribute__((cold))  int *f(int *);", head)
         self.assertNotIn("static int g", body)
+
+    def test_checked_by_the_compiler_that_built_the_binary(self):
+        self.assertTrue(candidate_compiler({"compiler": "clang-19.1.7"}).endswith("/clang-19.1.7/bin/clang"))
+        self.assertEqual([candidate_compiler(v) for v in ({"compiler": "gcc-13.3.0"}, {})], ["gcc", "gcc"])
+
+    def test_check_generates_code(self):
+        source = """#pragma GCC push_options
+            #pragma GCC target("avx2")
+            __attribute__((always_inline, gnu_inline)) extern inline int g(void) { return 1; }
+            #pragma GCC pop_options
+            int f(void) { return g(); }"""
+        self.assertIn("target specific option mismatch", compile_error(source))
+
+    def test_broken_compiler_is_not_a_candidate_error(self):
+        with self.assertRaises(RuntimeError):
+            compile_error("int x;", "false")
 
     def test_c23_keywords(self):
         source = """static_assert(sizeof(int) == 4); bool flip(bool x); void *none(void) { return nullptr; }
