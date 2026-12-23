@@ -129,23 +129,7 @@ python scripts/setup_b2r2.py
 
 `link_toolchains.py` registers GCC 13.3.0 for every architecture, so the full `--build-toolchains` step is the reliable setup. To watch toolchain builds from another shell: `python scripts/monitor_compilers.py`.
 
-## 2. Smoke test
-
-```bash
-source bfenv/bin/activate
-export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/smoke"
-python scripts/compile.py \
-  --config config/examples/binkit-verify-smoke.yaml \
-  --base-path "$PWD/out/binkit-verify-smoke" --build
-python scripts/extract_verify_tasks.py \
-  --base-path "$PWD/out/binkit-verify-smoke" \
-  --sources "$PWD/out/verify-sources/smoke" \
-  --out "$PWD/out/decompile_verify/smoke"
-```
-
-Expect `out/decompile_verify/smoke/spell.json`, `macchanger.json`, and `index.json`. Use `config/examples/binkit-verify-smoke-gcc.yaml` to skip Clang.
-
-## 3. Paper sources
+## 2. Paper sources
 
 Download `paper-sources.tar` from the Zenodo record in [source reproducibility](https://github.com/SoftSec-KAIST/BinForge/blob/main/docs/source-reproducibility.md) and place it at:
 
@@ -162,6 +146,22 @@ repo_root="$PWD"
 ```
 
 BinForge checks the archive against `config/source-snapshots/paper-sources.json` and then builds without downloading project sources.
+
+## 3. Smoke test
+
+```bash
+source bfenv/bin/activate
+export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/smoke"
+python scripts/compile.py \
+  --config config/examples/binkit-verify-smoke.yaml \
+  --base-path "$PWD/out/binkit-verify-smoke" --build
+python scripts/extract_verify_tasks.py \
+  --base-path "$PWD/out/binkit-verify-smoke" \
+  --sources "$PWD/out/verify-sources/smoke" \
+  --out "$PWD/out/decompile_verify/smoke"
+```
+
+Expect `out/decompile_verify/smoke/spell.json`, `macchanger.json`, and `index.json`. Use `config/examples/binkit-verify-smoke-gcc.yaml` to skip Clang.
 
 ## 4. Build BinKit and Popcon
 
