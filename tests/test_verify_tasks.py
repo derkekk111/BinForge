@@ -87,6 +87,10 @@ class CandidateTests(unittest.TestCase):
         head, *_ = self.standalone("static const int t[] = {1, 2, 3}; int n(void) { return sizeof t / sizeof *t; }", "n", (), {"t"})
         self.assertIn("extern const int t[3];", head)
 
+    def test_kinds_missing_from_the_python_binding(self):
+        self.standalone("enum __attribute__((flag_enum)) e { A = 1, B = 2 }; int f(enum e x) { return x & B; }", "f")
+        self.standalone("_Float16 half(_Float16 x) { return x / 2; }", "half")
+
     def test_unnamed_struct_keeps_its_body(self):
         head, *_ = self.standalone("typedef struct {char b[6];} mac_t; mac_t *f(mac_t *m) { return m; }", "f")
         self.assertIn("char b[6]", head)

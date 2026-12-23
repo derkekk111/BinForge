@@ -12,6 +12,12 @@ from clang.cindex import CursorKind as K
 from clang.cindex import Index, SourceLocation, SourceRange, StorageClass, TranslationUnitLoadError
 from clang.cindex import TypeKind as T
 
+# libclang returns kinds its Python binding does not list, such as the flag_enum attribute
+# and _Float16, and reading ``.kind`` would then raise.
+for _kinds in (K, T):
+    for _value in [i for i, kind in enumerate(_kinds._kinds) if kind is None]:
+        _kinds(_value)
+
 TAGS = {K.STRUCT_DECL, K.UNION_DECL, K.ENUM_DECL}
 ARRAYS = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
 POINTER_ARITHMETIC = {K.BINARY_OPERATOR, K.UNARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR}
