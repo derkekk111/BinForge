@@ -22,7 +22,7 @@ Changes on top of upstream:
 |--|--|
 | `scripts/extract_verify_tasks.py` | Collects saved x86_64 variants into one task JSON file per project, plus `index.json` and `skipped.json`. |
 | `binforge/verify_tasks.py` | Reads DWARF and machine code and writes tasks (`binary_path`, `function_address`, `candidate`, `bindings`, `interfaces`). Also copies the source files a binary's line table references. |
-| `binforge/compile_log.py` | Records the compile commands of every C file during `make` and replays them to save each distinct preprocessed version. A file compiled several times with different macros has several versions; the extractor picks the one whose object file has the same function names and sizes as the binary. |
+| `binforge/compile_log.py` | Records the compile commands of every C file during `make` and replays them to save each distinct preprocessed version. A file compiled several times with different macros has several versions; each command stamps an id into the debug info of its output, which tells the extractor the version a binary contains. |
 | `binforge/source_unit.py` | Parses preprocessed source with libclang and cuts it down to the declarations one function needs. |
 | `binforge/compile_manager.py` | When `BINFORGE_VERIFY_SOURCES_DIR` is set, records compile commands and saves the original and preprocessed sources before the build tree is deleted. For x86_64 it also writes the per-variant tasks. |
 | `binforge/config.py` | `BINFORGE_NUM_JOBS` and `BINFORGE_MAX_JOBS` override the default job count. |

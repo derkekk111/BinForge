@@ -21,7 +21,7 @@ from binforge.utils import (
     mkdir,
     set_env_variable,
 )
-from binforge.compile_log import install_shims
+from binforge.compile_log import LAUNCHER, install_shims
 from binforge.cmake_manager import generate_cmake_toolchain_file
 from binforge.build_monitor_state import update_variant
 from binforge.b2r2_validator import validate_binary_paths
@@ -626,7 +626,7 @@ def _compile_project_impl(
     make_log_path = f"{log_dir_path}/{log_prefix}_make.log"
     make_error_path = f"{log_dir_path}/{log_prefix}_make.error"
     verify_sources_dir = None if EXTRA_DEP else os.environ.get("BINFORGE_VERIFY_SOURCES_DIR")
-    if verify_sources_dir and project.use_configure:  # CMake exports its own compile commands
+    if verify_sources_dir:
         shims = install_shims(Path(work_dir_path).resolve(), ["clang", "gcc", f"{arch_prefix}-gcc"], os.environ["PATH"])
         command_make = f"PATH={shlex.quote(str(shims))}:$PATH {command_make}"
     command_make = f"{command_make} >{make_log_path} 2>{make_error_path}"
@@ -673,8 +673,8 @@ def _compile_project_impl(
 
         command_cmake = f"cmake -DCMAKE_INSTALL_PREFIX={install_prefix}"
         command_cmake = f"{command_cmake} -DCMAKE_BUILD_TYPE=Debug" # Debug for TikNib
-        if os.environ.get("BINFORGE_VERIFY_SOURCES_DIR"):
-            command_cmake = f"{command_cmake} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+        if verify_sources_dir:
+            command_cmake = f"{command_cmake} -DCMAKE_C_COMPILER_LAUNCHER={shlex.quote(str(shims / LAUNCHER))}"
         command_cmake = f"{command_cmake} -DCMAKE_TOOLCHAIN_FILE={toolchain_cmake_file_path} {state.extra_conf_options}"
 
         cmake_source_arg = get_cmake_source_arg(project, work_dir_path, build_path)

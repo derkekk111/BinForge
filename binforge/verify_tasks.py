@@ -37,22 +37,12 @@ from typing import NamedTuple
 import yaml
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
-from elftools.common.exceptions import ELFError
 from elftools.dwarf.dwarf_expr import DWARFExprParser
 from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
-from elftools.elf.enums import ENUM_RELOC_TYPE_x64
-from elftools.elf.relocation import RelocationHandler
 
-from binforge.compile_log import compile_commands, distinct_sources
+from binforge.compile_log import UNIT_ID, compile_commands, distinct_sources
 from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
-
-# pyelftools rejects an object file whose debug info has thread-local offsets. They are not
-# needed here, so leave them unrelocated.
-_RECIPES = RelocationHandler._RELOCATION_RECIPES_X64
-for _bits in (32, 64):
-    _RECIPES.setdefault(ENUM_RELOC_TYPE_x64[f"R_X86_64_DTPOFF{_bits}"],
-                        _RECIPES[ENUM_RELOC_TYPE_x64["R_X86_64_NONE"]]._replace(bytesize=_bits // 8))
 
 ANGR_BASE = 0x400000
 MANIFEST = "verify_manifest.json"
@@ -132,6 +122,13 @@ def _unit_path(top, name: str | None = None) -> str:
     return os.path.normpath(os.path.join(comp_dir.value.decode(), name) if comp_dir is not None else name)
 
 
+def _unit_id(top) -> str | None:
+    """Id of the command that compiled a unit, if it went through a shim."""
+    producer = top.attributes.get("DW_AT_producer")
+    found = UNIT_ID.search(producer.value.decode(errors="replace")) if producer else None
+    return found[1] if found else None
+
+
 def _compiled_files(binary: Path) -> set[str]:
     with binary.open("rb") as handle:
         elf = ELFFile(handle)
@@ -175,47 +172,23 @@ def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, l
     """Preprocess each compiled file of ``binaries``.
 
     Returns, for each DWARF path, the versions of the file that were compiled. Where there
-    are several, each lists the signatures of its object files.
+    are several, the ids of the commands tell which one a binary contains.
     """
     commands = compile_commands(work_dir)
     (dest / UNITS).mkdir(parents=True, exist_ok=True)
     units: dict[str, list[dict]] = {}
     number = count()
     for path in sorted(set().union(*map(_compiled_files, binaries))):
-        source = os.path.realpath(path)
-        versions = distinct_sources(commands.get(source, ()))
-        for text, entries in versions:
+        for text, entries in distinct_sources(commands.get(os.path.realpath(path), ())):
             file = f"{UNITS}/{next(number)}.i.gz"
             (dest / file).write_bytes(gzip.compress(text, 6))
-            units.setdefault(path, []).append({
-                "file": file, "arguments": entries[0]["arguments"],
-                "signatures": sorted(set().union(*(_object_signatures(Path(e["output"]), source) for e in entries)))
-                if len(versions) > 1 else []})
+            units.setdefault(path, []).append({"file": file, "arguments": entries[0]["arguments"],
+                                               "ids": [e["id"] for e in entries if "id" in e]})
     return units
 
 
-def _signature(functions: Iterable[tuple[str, int]]) -> str:
-    """Identifies compiled code by the name and size of each function."""
-    return hashlib.sha256(repr(sorted(functions)).encode()).hexdigest()
-
-
-def _object_signatures(path: Path, source: str) -> set[str]:
-    """Signatures of the code that ``path`` holds for ``source``."""
-    if not path.is_file():
-        return set()
-    with path.open("rb") as handle:
-        try:
-            elf = ELFFile(handle)
-            dwarf = elf.get_dwarf_info() if elf.has_dwarf_info() else None
-        except ELFError:
-            return set()
-        return {_signature((name, _size(parts)) for die in cu.get_top_DIE().iter_children()
-                           if die.tag == "DW_TAG_subprogram" and (name := _name(die)) and (parts := _code_ranges(die, dwarf)))
-                for cu in (dwarf.iter_CUs() if dwarf else ()) if os.path.realpath(_unit_path(cu.get_top_DIE())) == source}
-
-
 def unit_loader(saved: Path) -> Callable[..., RememberedUnit]:
-    """Saved units by DWARF path and code signature. Only the last few stay parsed."""
+    """Saved units by DWARF path and command id. Only the last few stay parsed."""
     units = json.loads((saved / MANIFEST).read_text()).get("units", {})
 
     @lru_cache(maxsize=2)
@@ -225,15 +198,16 @@ def unit_loader(saved: Path) -> Callable[..., RememberedUnit]:
 
     remembered = cache(lambda path, index: RememberedUnit(lambda: parse(path, index)))
 
-    def load(path: str, signature: str = "") -> RememberedUnit:
+    def load(path: str, unit_id: str | None = None) -> RememberedUnit:
         versions = units.get(path, [])
-        match [i for i, version in enumerate(versions) if len(versions) == 1 or signature in version["signatures"]]:
-            case [index]:
-                return remembered(path, index)
-            case []:
-                raise Skip("no compiled version of the source file matches the binary" if versions
-                           else "no preprocessed source for this file")
-        raise Skip("several compiled versions of the source file match the binary")
+        if not versions:
+            raise Skip("no preprocessed source for this file")
+        if unit_id is None and len(versions) == 1:
+            return remembered(path, 0)
+        index = next((i for i, version in enumerate(versions) if unit_id in version["ids"]), None)
+        if index is None:
+            raise Skip("binary does not tell which compiled version of the source file it contains")
+        return remembered(path, index)
 
     return load
 
@@ -481,7 +455,7 @@ class Function:
 
     @property
     def size(self) -> int:
-        return _size(self.parts)
+        return sum(end - start for start, end in self.parts)
 
     def contains(self, address: int) -> bool:
         return any(start <= address < end for start, end in self.parts)
@@ -516,6 +490,7 @@ class Binary:
     named: set[tuple[str, int]] = field(default_factory=set)  # every (symbol, file address)
     imports: dict[int, str] = field(default_factory=dict)  # PLT stub -> import name
     cu_sources: dict[int, str] = field(default_factory=dict)  # cu offset -> main source path
+    cu_ids: dict[int, str | None] = field(default_factory=dict)  # cu offset -> compile command id
 
     def rebase(self, address: int) -> int:
         return address + ANGR_BASE if self.e_type == "ET_DYN" and address < ANGR_BASE else address
@@ -534,16 +509,6 @@ class Binary:
     @cached_property
     def _scopes(self) -> dict[int, Scope]:
         return {}
-
-    def signature(self, cu_offset: int) -> str:
-        return self._signatures[cu_offset]
-
-    @cached_property
-    def _signatures(self) -> dict[int, str]:
-        units: dict[int, list[tuple[str, int]]] = {}
-        for f in self.functions:
-            units.setdefault(f.cu.cu_offset, []).append((f.name, f.size))
-        return {offset: _signature(functions) for offset, functions in units.items()}
 
     @cached_property
     def repeated_names(self) -> set[str]:
@@ -584,10 +549,6 @@ class Binary:
             return b""
         offset = address - section["sh_addr"]
         return section.data()[offset:offset + size]
-
-
-def _size(parts: list[tuple[int, int]]) -> int:
-    return sum(end - start for start, end in parts)
 
 
 def _code_ranges(die, dwarf) -> list[tuple[int, int]]:
@@ -638,6 +599,7 @@ def _load_binary(path: Path) -> Binary:
         top = cu.get_top_DIE()
         program = dwarf.line_program_for_CU(cu)
         binary.cu_sources[cu.cu_offset] = _unit_path(top)
+        binary.cu_ids[cu.cu_offset] = _unit_id(top)
 
         def decl(die):
             line = die.attributes.get("DW_AT_decl_line")
@@ -1086,7 +1048,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     scope = binary.scope(fn.cu.cu_offset)
     if scope.functions[fn.name] is not fn:
         raise Skip("compiler's specialised copy of a function")
-    unit = load_unit(unit_path, binary.signature(fn.cu.cu_offset))
+    unit = load_unit(unit_path, binary.cu_ids[fn.cu.cu_offset])
     facts = analyze_code(binary, fn)
     global_by_addr = sorted(scope.globals.values(), key=lambda g: g.address)
 

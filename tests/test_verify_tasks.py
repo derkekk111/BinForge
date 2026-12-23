@@ -1,5 +1,6 @@
 """Checks for decompile-verify task extraction."""
 
+import gzip
 import importlib.util
 import json
 import os
@@ -10,11 +11,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from binforge.compile_log import compile_commands, install_shims, preprocess
+from binforge.compile_log import LAUNCHER, compile_commands, install_shims, preprocess
 from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
 from binforge.verify_tasks import (
     CALLS,
     MANIFEST,
+    Skip,
     _format_types,
     _load_binary,
     _source_format_types,
@@ -201,7 +203,7 @@ class CandidateTests(unittest.TestCase):
             (work / "sub").mkdir()
             (work / "sub" / "a.c").write_text("#include <stdio.h>\nint a = N;\n")
             shims = install_shims(work, ["gcc", "no-such-compiler"], os.environ["PATH"])
-            self.assertEqual([p.name for p in shims.iterdir()], ["gcc"])
+            self.assertEqual({p.name for p in shims.iterdir()}, {"gcc", LAUNCHER})
             subprocess.run("gcc -DN=3 -MD -MF a.d -c a.c -o a.o", shell=True, check=True, cwd=work / "sub",
                            env={**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"})
             self.assertTrue((work / "sub" / "a.o").is_file())
@@ -352,62 +354,45 @@ class BinaryFactsTests(unittest.TestCase):
 class RepeatedCompileTests(unittest.TestCase):
     """One source file compiled several times with different macros."""
 
-    def build(self, tmp: str, source: str, *variants: tuple[str, ...], extra: tuple[list[str], ...] = (), compiler: str = "gcc"):
-        work = (Path(tmp) / "work").resolve()
-        work.mkdir()
-        (work / "a.c").write_text(source)
-        commands, binaries = [], []
-        for i, macros in enumerate(variants):
-            commands.append([compiler, "-g", "-O0", *macros, "-c", "a.c", "-o", f"{i}.o"])
-            subprocess.run(commands[-1], cwd=work, check=True)
-            subprocess.run([compiler, f"{i}.o", "-o", f"p{i}"], cwd=work, check=True)
-            binaries.append(work / f"p{i}")
-        (work / "compile_commands.json").write_text(json.dumps(
-            [{"directory": str(work), "file": "a.c", "arguments": c} for c in (*commands, *extra)]))
-        saved = save_variant_sources(binaries, work, Path(tmp) / "saved", variant := {"name": "v", "cflags": "-g -O0"})
-        load, results = unit_loader(saved), []
-        for binary in binaries:
-            skipped = []
-            results.append(({t["name"]: t for t in extract_tasks(
-                binary, saved, variant=variant, binary_rel=binary.name, load_unit=load,
-                original_root=str(work), skipped=skipped)}, {s["name"]: s["reason"] for s in skipped}))
-        return results
+    def build(self, source: str, *variants: tuple[str, ...], compiler: str = "gcc", launcher: bool = False):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = (Path(tmp) / "work").resolve()
+            work.mkdir()
+            (work / "a.c").write_text(source)
+            shims, binaries = install_shims(work, [compiler], os.environ["PATH"]), []
+            command = [str(shims / LAUNCHER), shutil.which(compiler)] if launcher else [str(shims / compiler)]
+            for i, macros in enumerate(variants):
+                subprocess.run([*command, "-g", "-O0", *macros, "-c", "a.c", "-o", f"{i}.o"], cwd=work, check=True)
+                subprocess.run([*command, f"{i}.o", "-o", f"p{i}"], cwd=work, check=True)
+                binaries.append(work / f"p{i}")
+            subprocess.run([*command, "-MM", "-DN=99", "a.c", "-o", "a.d"], cwd=work, check=True)
+            saved = save_variant_sources(binaries, work, Path(tmp) / "saved", variant := {"name": "v", "cflags": "-g -O0"})
+            load = unit_loader(saved)
+            return [{t["name"]: t["candidate"] for t in extract_tasks(
+                binary, saved, variant=variant, binary_rel=binary.name, load_unit=load, original_root=str(work))}
+                for binary in binaries]
 
     def test_each_binary_gets_its_own_version(self):
-        source = """
-            #if N == 1
-            int main(void) { return 1; }
-            #else
-            int helper(int x) { return x + N; }
-            int main(void) { return helper(N); }
-            #endif"""
-        with tempfile.TemporaryDirectory() as tmp:
-            (one, _), (two, _) = self.build(tmp, source, ("-DN=1",), ("-DN=2",), extra=(["gcc", "-MM", "-DN=3", "a.c", "-o", "a.d"],))
-        self.assertIn("return 1;", one["main"]["candidate"])
-        self.assertIn("helper(2)", two["main"]["candidate"])
-        self.assertIn("helper", two)
-
-    def test_versions_with_thread_local_variables(self):
-        source = "__thread int t; int main(void) { if (N > 1) t += N; return t + N; }"
+        # Same function names and sizes, so only the stamp tells the versions apart.
+        source = "__thread int t; int main(void) { return t + N; }"
         for compiler in filter(shutil.which, ("gcc", "clang")):
-            with tempfile.TemporaryDirectory() as tmp:
-                results = self.build(tmp, source, ("-DN=1",), ("-DN=2",), compiler=compiler)
-            for n, (tasks, _) in enumerate(results, 1):
-                self.assertIn(f"return t + {n};", tasks["main"]["candidate"])
+            for launcher in (False, True):
+                with self.subTest(compiler=compiler, launcher=launcher):
+                    results = self.build(source, ("-DN=1",), ("-DN=2",), ("-DN=1", "-DUNUSED"), compiler=compiler, launcher=launcher)
+                    self.assertEqual([next(n for n in (1, 2, 99) if f"t + {n};" in r["main"]) for r in results], [1, 2, 1])
 
-    def test_versions_that_cannot_be_told_apart_are_skipped(self):
+    def test_version_is_not_guessed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for tasks, skipped in self.build(tmp, "int main(void) { return N; }", ("-DN=1",), ("-DN=2",)):
-                self.assertNotIn("main", tasks)
-                self.assertEqual(skipped["main"], "several compiled versions of the source file match the binary")
-
-    def test_rewritten_object_keeps_the_last_command(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp).resolve()
-            (work / "compile_commands.json").write_text(json.dumps(
-                [{"directory": str(work), "command": f"gcc -DN={n} -c a.c"} for n in (1, 2)]))
-            (command,) = compile_commands(work)[str(work / "a.c")]
-        self.assertIn("-DN=2", command["arguments"])
+            saved = Path(tmp)
+            (saved / "a.gz").write_bytes(gzip.compress(b"int f(void) { return 1; }"))
+            version = {"file": "a.gz", "arguments": [], "ids": ["1"]}
+            (saved / MANIFEST).write_text(json.dumps({"units": {"one.c": [version], "two.c": [version, {**version, "ids": ["2"]}]}}))
+            load = unit_loader(saved)
+            self.assertIn("f", load("one.c").functions)
+            self.assertIn("f", load("two.c", "2").functions)
+            for arguments in (("one.c", "3"), ("two.c",), ("two.c", "3")):
+                with self.assertRaises(Skip):
+                    load(*arguments)
 
 
 @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
