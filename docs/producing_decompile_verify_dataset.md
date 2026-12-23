@@ -22,9 +22,11 @@ Changes on top of upstream:
 |--|--|
 | `scripts/extract_verify_tasks.py` | Collects saved x86_64 variants into one task JSON file per project, plus `index.json` and `skipped.json`. |
 | `binforge/verify_tasks.py` | Reads DWARF and machine code and writes tasks (`binary_path`, `function_address`, `candidate`, `bindings`, `interfaces`). Also copies the source files a binary's line table references. |
-| `binforge/compile_manager.py` | When `BINFORGE_VERIFY_SOURCES_DIR` is set, exports compile commands and saves those sources before the build tree is deleted. For x86_64 it also writes the per-variant tasks. |
+| `binforge/compile_log.py` | Records the compile command of every C file during `make` and replays it to save the preprocessed source. |
+| `binforge/source_unit.py` | Parses preprocessed source with libclang and cuts it down to the declarations one function needs. |
+| `binforge/compile_manager.py` | When `BINFORGE_VERIFY_SOURCES_DIR` is set, records compile commands and saves the original and preprocessed sources before the build tree is deleted. For x86_64 it also writes the per-variant tasks. |
 | `binforge/config.py` | `BINFORGE_NUM_JOBS` and `BINFORGE_MAX_JOBS` override the default job count. |
-| `requirements.txt` | Adds `pyelftools` and `capstone` for DWARF parsing and x86-64 disassembly. |
+| `requirements.txt` | Adds `pyelftools` and `capstone` for DWARF parsing and x86-64 disassembly, and `libclang` for trimming sources. |
 | `config/examples/binkit-verify-x86_64.yaml` | Full BinKit x86_64 matrix. |
 | `config/examples/popcon-verify-x86_64.yaml` | Full Popcon x86_64 matrix. |
 | `config/examples/binkit-verify-smoke.yaml` | Small smoke matrix (`spell`, `macchanger`). |
@@ -47,7 +49,7 @@ Changes on top of upstream:
 | `out/decompile_verify/*/index.json` | Task and variant counts |
 | `out/decompile_verify/*/skipped.json` | Functions that were not turned into tasks |
 
-Each task has `binary_path`, `function_address`, `candidate` (the original source function), `bindings`, `interfaces`, and `name`. Published BinForge binary archives do not include the captured sources, so extraction requires this rebuild with `BINFORGE_VERIFY_SOURCES_DIR` set.
+Each task has `binary_path`, `function_address`, `candidate` (the original function with only the declarations it needs, so it compiles without any header), `bindings`, `interfaces`, and `name`. Published BinForge binary archives do not include the captured sources, so extraction requires this rebuild with `BINFORGE_VERIFY_SOURCES_DIR` set.
 
 Configs used:
 
@@ -102,7 +104,7 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-Activate `bfenv` in every new shell before the Python commands below. `requirements.txt` includes `pyelftools` and `capstone`, which the extractor uses.
+Activate `bfenv` in every new shell before the Python commands below. `requirements.txt` includes `pyelftools`, `capstone` and `libclang`, which the extractor uses. It also needs `gcc`: a function whose candidate does not compile with the verifier's flags is listed in `skipped.json` instead.
 
 On a small VM, cap parallelism before the first compile (the default config asks for 32 jobs):
 

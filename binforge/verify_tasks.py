@@ -3,12 +3,14 @@
 Two entry points:
 
 * ``save_variant_sources`` runs inside ``compile_manager`` before the work directory is
-  deleted. It copies every source file the DWARF line tables reference, plus the final
-  per-variant flags, so tasks can still be extracted after the build tree is gone.
+  deleted. It copies every source file the DWARF line tables reference, the preprocessed
+  form of every compiled file, and the final per-variant flags, so tasks can still be
+  extracted after the build tree is gone.
 * ``extract_tasks`` reads one binary's DWARF and machine code and emits tasks in the same
   format as the REALTYPE ``decompile_verify.json`` (``binary_path``, ``function_address``,
-  ``candidate``, ``bindings``, ``interfaces``), with the original source function as the
-  candidate so every task can be run as a positive control.
+  ``candidate``, ``bindings``, ``interfaces``), with the original function as the candidate
+  so every task can be run as a positive control. The candidate holds only the declarations
+  that function needs and compiles without any header.
 * ``write_variant_tasks`` writes those tasks next to the saved sources. The disassembler
   is x86-64, so other architectures are skipped. ``scripts/extract_verify_tasks.py``
   gathers every saved variant into one JSON file per project.
@@ -16,6 +18,7 @@ Two entry points:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -23,10 +26,9 @@ import re
 import shlex
 import shutil
 import subprocess
-import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 import yaml
@@ -34,10 +36,16 @@ from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
 from elftools.elf.elffile import ELFFile
 
+from binforge.compile_log import compile_commands, preprocess
+from binforge.source_unit import SourceUnit, Unsupported
+
 ANGR_BASE = 0x400000
 MANIFEST = "verify_manifest.json"
 TASKS = "tasks.json"
 SKIPPED = "skipped.json"
+UNITS = "units"
+# What the verifier compiles candidates with.
+CANDIDATE_CC = ["gcc", "-O2", "-fno-builtin", "-w", "-x", "c", "-fsyntax-only", "-"]
 
 BASE, POINTER, ARRAY, TYPEDEF = "DW_TAG_base_type", "DW_TAG_pointer_type", "DW_TAG_array_type", "DW_TAG_typedef"
 STRUCT, UNION, ENUM, SUBROUTINE = "DW_TAG_structure_type", "DW_TAG_union_type", "DW_TAG_enumeration_type", "DW_TAG_subroutine_type"
@@ -52,21 +60,28 @@ FORMAT_ARG = {
 SCANF_LIKE = {"scanf", "__isoc99_scanf", "sscanf", "__isoc99_sscanf", "fscanf", "__isoc99_fscanf"}
 FIXED_VARIADIC = {"open": ["int"], "fcntl": ["long"], "ioctl": ["unsigned long"]}
 ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
-# Source call → (binary import after glibc inlining, candidate macro). When the binary only
-# imported the right-hand symbol, keep the source spelling via a macro so the Space binds it.
+# Source call → (binary import after glibc inlining, its declaration, candidate macro). When the
+# binary only imported the second symbol, keep the source spelling via a macro so the Space binds it.
+_STRTOL = "long strtol(const char *s, char **end, int base);"
 IMPORT_ALIASES = {
-    "atoi": ("strtol", "#undef atoi\n#define atoi(s) ((int)strtol((s), 0, 10))"),
-    "atol": ("strtol", "#undef atol\n#define atol(s) (strtol((s), 0, 10))"),
-    "atoll": ("strtoll", "#undef atoll\n#define atoll(s) (strtoll((s), 0, 10))"),
-    "atof": ("strtod", "#undef atof\n#define atof(s) (strtod((s), 0))"),
+    "atoi": ("strtol", _STRTOL, "#undef atoi\n#define atoi(s) ((int)strtol((s), 0, 10))"),
+    "atol": ("strtol", _STRTOL, "#undef atol\n#define atol(s) (strtol((s), 0, 10))"),
+    "atoll": ("strtoll", "long long strtoll(const char *s, char **end, int base);",
+              "#undef atoll\n#define atoll(s) (strtoll((s), 0, 10))"),
+    "atof": ("strtod", "double strtod(const char *s, char **end);", "#undef atof\n#define atof(s) (strtod((s), 0))"),
 }
 # Source spelling → fortified import the binary may have when built with _FORTIFY_SOURCE.
 FORTIFY_ALIASES = {
-    "printf": ("__printf_chk", "#undef printf\n#define printf(...) __printf_chk(1, __VA_ARGS__)"),
-    "fprintf": ("__fprintf_chk", "#undef fprintf\n#define fprintf(fp, ...) __fprintf_chk(1, (fp), __VA_ARGS__)"),
-    "sprintf": ("__sprintf_chk", "#undef sprintf\n#define sprintf(buf, ...) __sprintf_chk(1, (buf), __builtin_object_size(buf, 2), __VA_ARGS__)"),
-    "snprintf": ("__snprintf_chk", "#undef snprintf\n#define snprintf(buf, n, ...) __snprintf_chk((buf), (n), 1, __builtin_object_size(buf, 2), __VA_ARGS__)"),
+    "printf": ("__printf_chk", "int __printf_chk(int flag, const char *fmt, ...);",
+               "#undef printf\n#define printf(...) __printf_chk(1, __VA_ARGS__)"),
+    "fprintf": ("__fprintf_chk", "int __fprintf_chk(void *fp, int flag, const char *fmt, ...);",
+                "#undef fprintf\n#define fprintf(fp, ...) __fprintf_chk((fp), 1, __VA_ARGS__)"),
+    "sprintf": ("__sprintf_chk", "int __sprintf_chk(char *buf, int flag, unsigned long size, const char *fmt, ...);",
+                "#undef sprintf\n#define sprintf(buf, ...) __sprintf_chk((buf), 1, __builtin_object_size(buf, 2), __VA_ARGS__)"),
+    "snprintf": ("__snprintf_chk", "int __snprintf_chk(char *buf, unsigned long n, int flag, unsigned long size, const char *fmt, ...);",
+                 "#undef snprintf\n#define snprintf(buf, n, ...) __snprintf_chk((buf), (n), 1, __builtin_object_size(buf, 2), __VA_ARGS__)"),
 }
+ALIAS_DECLARATIONS = {name: declaration for name, declaration, _ in (*IMPORT_ALIASES.values(), *FORTIFY_ALIASES.values())}
 # Code-generation flags a fixer must not add or drop; recorded with every task.
 CODEGEN_FLAG = re.compile(r"^-(O\w*|g\w*|f(no-)?(pie|PIE|pic|PIC|inline\S*|stack-protector\S*|omit-frame-pointer|lto\S*)|m\S+|no-pie|pie)$")
 
@@ -96,6 +111,18 @@ def _dwarf_source_files(binary: Path) -> set[str]:
     return files
 
 
+def _unit_path(top, name: str | None = None) -> str:
+    """Absolute path of ``name``, by default the file the compilation unit was built from."""
+    name, comp_dir = name or _name(top) or "", top.attributes.get("DW_AT_comp_dir")
+    return os.path.normpath(os.path.join(comp_dir.value.decode(), name) if comp_dir is not None else name)
+
+
+def _compiled_files(binary: Path) -> set[str]:
+    with binary.open("rb") as handle:
+        elf = ELFFile(handle)
+        return {_unit_path(cu.get_top_DIE()) for cu in elf.get_dwarf_info().iter_CUs()} if elf.has_dwarf_info() else set()
+
+
 def code_generation_flags(cflags: str) -> list[str]:
     return [flag for flag in shlex.split(cflags) if CODEGEN_FLAG.match(flag)]
 
@@ -117,57 +144,44 @@ def save_variant_sources(binaries: list[Path], work_dir: Path, dest: Path, varia
                 (dest / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, dest / relative)
                 copied.append(str(relative))
-    commands = work_dir / "compile_commands.json"
-    if commands.is_file():
-        shutil.copy2(commands, dest / "compile_commands.json")
+    units = _save_units(binaries, work_dir, dest)
     manifest = {
         "work_dir": str(work_dir),
         "variant": {**variant, "codegen_flags": code_generation_flags(variant.get("cflags", ""))},
         "binaries": [Path(b).name for b in binaries],
         "sources": sorted(copied),
+        "units": units,
     }
     dest.mkdir(parents=True, exist_ok=True)
     (dest / MANIFEST).write_text(json.dumps(manifest, indent=2))
     return dest
 
 
-class EmptyPrototypes:
-    """Import prototypes when no compile database is available."""
-
-    def get(self, source: Path, names: list[str]) -> dict[str, str]:
-        return {}
-
-
-def compile_command_from_database(saved: Path, original_root: str):
-    """argv for one saved source, from ``compile_commands.json``, without ``-c`` or ``-o``."""
-    entries = json.loads((saved / "compile_commands.json").read_text())
-
-    def command(source: Path) -> list[str]:
-        for entry in entries:
-            if Path(entry["file"]).name != source.name:
-                continue
-            arguments = entry.get("arguments")
-            if arguments is None:
-                arguments = shlex.split(entry["command"])
-            argv, skip = [], False
-            for arg in arguments:
-                if skip or arg in ("-c", entry["file"]):
-                    skip = False
-                    continue
-                if arg == "-o":
-                    skip = True
-                    continue
-                argv.append(str(arg).replace(original_root, str(saved)))
-            return argv
-        raise FileNotFoundError(f"no compile command for {source}")
-
-    return command
+def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, str]:
+    """Preprocess each compiled file of ``binaries``. Maps its DWARF path to the saved copy."""
+    commands = compile_commands(work_dir)
+    (dest / UNITS).mkdir(parents=True, exist_ok=True)
+    units: dict[str, str] = {}
+    for binary in binaries:
+        for path in _compiled_files(binary) - units.keys():
+            entry = commands.get(os.path.realpath(path))
+            if entry is not None and (text := preprocess(entry)) is not None:
+                units[path] = f"{UNITS}/{len(units)}.i.gz"
+                (dest / units[path]).write_bytes(gzip.compress(text, 6))
+    return units
 
 
-def prototypes_from_saved(saved: Path, original_root: str):
-    if (saved / "compile_commands.json").is_file():
-        return ImportPrototypes(compile_command_from_database(saved, original_root))
-    return EmptyPrototypes()
+def unit_loader(saved: Path) -> Callable[[str], SourceUnit]:
+    """Parse saved units on demand; a parsed unit is large, so only the last few are kept."""
+    units = json.loads((saved / MANIFEST).read_text()).get("units", {})
+
+    @lru_cache(maxsize=2)
+    def load(path: str) -> SourceUnit:
+        if path not in units:
+            raise Skip("no preprocessed source for this file")
+        return SourceUnit(gzip.decompress((saved / units[path]).read_bytes()))
+
+    return load
 
 
 def variant_binaries(base: Path, manifest: dict) -> list[Path]:
@@ -234,7 +248,7 @@ def write_variant_tasks(binaries: list[Path], saved: Path, *, original_root: str
         if variant.get("arch") not in (None, "x86_64"):
             skipped.append({"binary": "", "name": "", "reason": f"unsupported arch {variant.get('arch')}"})
             return
-        prototypes = prototypes_from_saved(saved, original_root)
+        load_unit = unit_loader(saved)
         for binary in binaries:
             if not binary.is_file():
                 skipped.append({"binary": str(binary), "name": "", "reason": "binary missing"})
@@ -242,7 +256,7 @@ def write_variant_tasks(binaries: list[Path], saved: Path, *, original_root: str
             try:
                 yield from extract_tasks(
                     binary, saved, variant=variant, binary_rel=str(binary.resolve()),
-                    import_prototypes=prototypes, original_root=original_root, skipped=skipped,
+                    load_unit=load_unit, original_root=original_root, skipped=skipped,
                 )
             except Skip as reason:
                 skipped.append({"binary": str(binary), "name": "", "reason": str(reason)})
@@ -434,12 +448,13 @@ class Binary:
     def rebase(self, address: int) -> int:
         return address + ANGR_BASE if self.e_type == "ET_DYN" and address < ANGR_BASE else address
 
+    @cached_property
+    def _sections(self) -> list:
+        """Mapped sections; pyelftools re-parses every header on each iteration."""
+        return [(s["sh_addr"], s["sh_addr"] + s["sh_size"], s) for s in self.elf.iter_sections() if s["sh_addr"]]
+
     def section_of(self, address: int):
-        for section in self.elf.iter_sections():
-            start = section["sh_addr"]
-            if start and start <= address < start + section["sh_size"]:
-                return section
-        return None
+        return next((section for start, end, section in self._sections if start <= address < end), None)
 
     def read(self, address: int, size: int) -> bytes:
         section = self.section_of(address)
@@ -466,11 +481,7 @@ def _load_binary(path: Path) -> Binary:
     for cu in dwarf.iter_CUs():
         top = cu.get_top_DIE()
         program = dwarf.line_program_for_CU(cu)
-        comp_dir = top.attributes.get("DW_AT_comp_dir")
-        cu_name = _name(top) or ""
-        if comp_dir is not None and not cu_name.startswith("/"):
-            cu_name = os.path.join(comp_dir.value.decode(), cu_name)
-        binary.cu_sources[cu.cu_offset] = os.path.normpath(cu_name)
+        binary.cu_sources[cu.cu_offset] = _unit_path(top)
 
         def decl(die):
             line = die.attributes.get("DW_AT_decl_line")
@@ -702,190 +713,24 @@ def _source_format_types(source: str, name: str) -> list[str] | None:
     return list(seen.pop()) if len(seen) == 1 else None
 
 
-# --------------------------------------------------------------------------- import prototypes
-
-
-class ImportPrototypes:
-    """Prototypes of imported functions, taken from the toolchain's own headers.
-
-    Compiles the CU's source plus ``__typeof__(name) *probe = name;`` for each import and
-    reads the resulting function-pointer types back from DWARF, so the prototype is exactly
-    what the sysroot headers declared to the compiler that built the binary.
-    """
-
-    def __init__(self, compile_command):
-        self.compile_command = compile_command  # (source path) -> argv list without -o / -c
-        self.cache: dict[tuple[str, str], str | None] = {}
-
-    def get(self, source: Path, names: list[str]) -> dict[str, str]:
-        wanted = [n for n in names if (str(source), n) not in self.cache]
-        if wanted:
-            found = self._probe(source, wanted)
-            if found is None:  # one bad name breaks the whole probe; retry one by one
-                found = {}
-                for name in wanted:
-                    found.update(self._probe(source, [name]) or {})
-            for name in wanted:
-                self.cache[(str(source), name)] = found.get(name)
-        return {n: p for n in names if (p := self.cache[(str(source), n)])}
-
-    def _probe(self, source: Path, names: list[str]) -> dict[str, str] | None:
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / source.name
-            text = source.read_text(errors="replace")
-            text += "\n" + "\n".join(f"__typeof__({n}) *__bf_probe_{n} = {n};" for n in names) + "\n"
-            probe.write_text(text)
-            obj = Path(tmp) / "probe.o"
-            argv = self.compile_command(source) + ["-I", str(source.parent), "-O0", "-g", "-w", "-c", str(probe), "-o", str(obj)]
-            if subprocess.run(argv, capture_output=True).returncode != 0:
-                return None
-            out = {}
-            with obj.open("rb") as handle:
-                for cu in ELFFile(handle).get_dwarf_info().iter_CUs():
-                    for die in cu.get_top_DIE().iter_children():
-                        name = _name(die) or ""
-                        if die.tag == "DW_TAG_variable" and name.startswith("__bf_probe_"):
-                            import_name = name[len("__bf_probe_"):]
-                            fn_type = _strip(_type(_strip(_type(die))))
-                            try:
-                                out[import_name] = prototype(fn_type, import_name) if fn_type is not None else None
-                            except Skip:
-                                pass
-            return out
-
-
 # --------------------------------------------------------------------------- source -> candidate
 
 
-@dataclass
-class Item:
-    start: int
-    end: int  # exclusive
-    kind: str  # func | stmt | pp
-    name: str = ""
+CALLS = "/* definitions */\n"
 
 
-@lru_cache(maxsize=8)  # every function in a file needs the same split
-def top_level_items(text: str) -> list[Item]:
-    """Split C source into top-level function definitions, statements and preprocessor lines."""
-    items: list[Item] = []
-    i, n, depth, start = 0, len(text), 0, None
-    brace_seen = False
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j < 0 else j
-            continue
-        if text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        if c in "\"'":
-            j = i + 1
-            while j < n and text[j] != c:
-                j += 2 if text[j] == "\\" else 1
-            i = j + 1
-            continue
-        if c == "#" and depth == 0 and start is None:
-            j = i
-            while True:
-                k = text.find("\n", j)
-                if k < 0:
-                    k = n
-                    break
-                if text[k - 1] != "\\":
-                    break
-                j = k + 1
-            items.append(Item(i, k, "pp"))
-            i = k + 1
-            continue
-        if start is None and not c.isspace():
-            start, brace_seen = i, False
-        if c in "([{":
-            if c == "{" and depth == 0:
-                brace_seen = True
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-            if c == "}" and depth == 0 and start is not None:
-                header = text[start:text.index("{", start)]
-                if "(" in header and "=" not in header and not re.match(r"\s*(typedef|struct|union|enum)\b", header):
-                    names = re.findall(r"([A-Za-z_]\w*)\s*\(", header)
-                    items.append(Item(start, i + 1, "func", names[0] if names else ""))
-                    start = None
-        elif c == ";" and depth == 0 and start is not None:
-            items.append(Item(start, i + 1, "stmt"))
-            start = None
-        i += 1
-    return items
+_COMPILE_ERRORS: dict[bytes, str | None] = {}  # programs of one project share most candidates
 
 
-def function_source(source: Path, name: str) -> str:
-    text = source.read_text(errors="replace")
-    for item in top_level_items(text):
-        if item.kind == "func" and item.name == name:
-            return text[item.start:item.end]
-    raise Skip("function definition not found in source")
-
-
-_STORAGE = re.compile(r"\b(static|inline|__inline__|__inline)\b\s*")
-
-
-def _strip_storage(header: str) -> str:
-    return _STORAGE.sub("", header)
-
-
-def _top_level_cut(text: str, ch: str) -> int:
-    depth = 0
-    for index, c in enumerate(text):
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == ch and depth == 0:
-            return index
-    return -1
-
-
-def build_candidate(source: Path, target: str, out_of_line: set[str], bound_globals: dict[str, int],
-                    include_dirs: list[Path]) -> tuple[str, str]:
-    """Return (candidate C, original function text) for the positive control.
-
-    The target keeps its original body. Other functions that exist out-of-line in the binary
-    become prototypes (the verifier binds them by address); functions that were only inlined
-    keep their bodies. Globals the target uses become ``extern`` so they bind to the binary.
-    """
-    text = source.read_text(errors="replace")
-    pieces, cursor, original = [], 0, ""
-    for item in top_level_items(text):
-        chunk = text[item.start:item.end]
-        replacement = chunk
-        if item.kind == "func":
-            body = chunk.index("{")
-            if item.name == target:
-                original = chunk
-                replacement = _strip_storage(chunk[:body]) + chunk[body:]
-            elif item.name in out_of_line:
-                replacement = _strip_storage(chunk[:body]).rstrip() + ";"
-        elif item.kind == "stmt":
-            is_prototype = "(" in chunk and "=" not in chunk and not re.match(r"\s*(typedef|struct|union|enum)\b", chunk)
-            declared = [g for g in bound_globals if re.search(rf"\b{re.escape(g)}\b", chunk)]
-            if is_prototype and not declared:
-                replacement = _strip_storage(chunk)
-            elif declared and not chunk.lstrip().startswith(("extern", "typedef")):
-                cut = _top_level_cut(chunk, "=")
-                head = (chunk[:cut] if cut >= 0 else chunk[:-1]).rstrip()
-                replacement = "extern " + _strip_storage(head) + ";"
-        pieces.append(text[cursor:item.start] + replacement)
-        cursor = item.end
-    pieces.append(text[cursor:])
-    if not original:
-        raise Skip("function definition not found in source")
-    body = _inline_local_includes("".join(pieces), source.parent, include_dirs, set())
-    # The Space compiles candidates at -O2 with its own glibc; without these, printf becomes
-    # __printf_chk and atoi an inlined strtol, neither of which the binary imports.
-    return "#undef _FORTIFY_SOURCE\n#define __NO_INLINE__ 1\n" + body, original
+def compile_error(candidate: str) -> str | None:
+    """First error the verifier's compiler reports for a candidate, if any."""
+    source = candidate.encode(errors="replace")
+    digest = hashlib.sha256(source).digest()
+    if digest not in _COMPILE_ERRORS:
+        result = subprocess.run(CANDIDATE_CC, input=source, capture_output=True)
+        errors = re.findall(r"error: (.*)", result.stderr.decode(errors="replace"))
+        _COMPILE_ERRORS[digest] = None if result.returncode == 0 else (errors or ["unknown error"])[0]
+    return _COMPILE_ERRORS[digest]
 
 
 def _import_addrs(binary) -> dict[str, int]:
@@ -893,14 +738,11 @@ def _import_addrs(binary) -> dict[str, int]:
 
 
 def _insert_candidate_macros(candidate: str, macros: list[str]) -> str:
-    """Place alias macros just after the fortify / no-inline preamble."""
+    """Place alias macros between the declarations, which they must not rewrite, and the code."""
     if not macros:
         return candidate
     block = "\n".join(macros) + "\n"
-    marker = "#define __NO_INLINE__ 1\n"
-    if marker in candidate:
-        return candidate.replace(marker, marker + block, 1)
-    return block + candidate
+    return candidate.replace(CALLS, CALLS + block, 1) if CALLS in candidate else block + candidate
 
 
 def reconcile_candidate_imports(candidate: str, callees: dict[str, int | None], binary) -> str:
@@ -916,7 +758,7 @@ def reconcile_candidate_imports(candidate: str, callees: dict[str, int | None], 
     available_names = set(available) | {n for n, a in callees.items() if a is not None}
     macros: list[str] = []
 
-    for source_name, (binary_name, macro) in IMPORT_ALIASES.items():
+    for source_name, (binary_name, declaration, macro) in IMPORT_ALIASES.items():
         if not re.search(rf"\b{re.escape(source_name)}\s*\(", candidate):
             continue
         if source_name in available_names and source_name in callees and callees[source_name] is not None:
@@ -928,10 +770,10 @@ def reconcile_candidate_imports(candidate: str, callees: dict[str, int | None], 
             continue
         callees[binary_name] = addr
         callees.pop(source_name, None)  # do not bind a PLT that is not there
-        if macro and macro not in macros and f"#define {source_name}" not in candidate:
-            macros.append(macro)
+        if f"#define {source_name}" not in candidate:
+            macros.append(f"{declaration}\n{macro}")
 
-    for source_name, (binary_name, macro) in FORTIFY_ALIASES.items():
+    for source_name, (binary_name, declaration, macro) in FORTIFY_ALIASES.items():
         if not re.search(rf"\b{re.escape(source_name)}\s*\(", candidate):
             continue
         # Source says printf; binary only has __printf_chk
@@ -941,8 +783,8 @@ def reconcile_candidate_imports(candidate: str, callees: dict[str, int | None], 
             continue
         callees[binary_name] = available[binary_name]
         callees.pop(source_name, None)
-        if macro and macro not in macros and f"#define {source_name}" not in candidate:
-            macros.append(macro)
+        if f"#define {source_name}" not in candidate:
+            macros.append(f"{declaration}\n{macro}")
 
     return _insert_candidate_macros(candidate, macros)
 
@@ -1046,20 +888,6 @@ def resolve_variadic_types(name: str, proto: str, facts, binary, original: str, 
     return None
 
 
-def _inline_local_includes(text: str, directory: Path, include_dirs: list[Path], seen: set) -> str:
-    def replace(match):
-        for base in [directory, *include_dirs]:
-            path = (base / match.group(1)).resolve()
-            if path.is_file():
-                if path in seen:
-                    return ""
-                seen.add(path)
-                return _inline_local_includes(path.read_text(errors="replace"), path.parent, include_dirs, seen)
-        return match.group(0)
-
-    return re.sub(r'^\s*#\s*include\s+"([^"]+)"', replace, text, flags=re.M)
-
-
 # --------------------------------------------------------------------------- tasks
 
 
@@ -1070,8 +898,8 @@ def _yaml_map(title: str, items: dict[str, int]) -> str:
 
 
 def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary_rel: str,
-                  import_prototypes: ImportPrototypes, original_root: str | None = None,
-                  include_dirs: list[Path] = (), skipped: list | None = None) -> Iterator[dict]:
+                  load_unit: Callable[[str], SourceUnit], original_root: str | None = None,
+                  skipped: list | None = None) -> Iterator[dict]:
     """Tasks for every out-of-line project function in ``binary_path``.
 
     ``original_root`` is the build directory recorded in DWARF; paths under it are mapped to
@@ -1088,17 +916,18 @@ def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary
 
     for fn in sorted(binary.functions.values(), key=lambda f: f.low):
         try:
-            yield _task(binary, fn, local, variant, binary_rel, import_prototypes, list(include_dirs))
-        except Skip as reason:
+            yield _task(binary, fn, local, variant, binary_rel, load_unit)
+        except (Skip, Unsupported) as reason:
             if skipped is not None:
                 skipped.append({"binary": binary_rel, "name": fn.name, "reason": str(reason)})
 
 
-def _task(binary, fn, local, variant, binary_rel, import_prototypes, include_dirs) -> dict:
-    cu_source = local(binary.cu_sources.get(fn.cu.cu_offset, ""))
+def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
+    unit_path = binary.cu_sources.get(fn.cu.cu_offset, "")
     decl_source = local(fn.decl_file)
-    if cu_source is None or decl_source is None:
+    if local(unit_path) is None or decl_source is None:
         raise Skip("not project code (runtime / toolchain)")
+    unit = load_unit(unit_path)
     facts = analyze_code(binary, fn)
     global_by_addr = sorted(binary.globals.values(), key=lambda g: g.address)
 
@@ -1120,28 +949,36 @@ def _task(binary, fn, local, variant, binary_rel, import_prototypes, include_dir
             if name and name not in binary.functions:
                 globals_[name] = address  # e.g. stdout via copy relocation
 
-    original = function_source(decl_source, fn.name)
+    file, first, last = unit.lines(fn.name)
+    source = local(_unit_path(fn.cu.get_top_DIE(), file)) or decl_source
+    original = "\n".join(source.read_text(errors="replace").splitlines()[first - 1:last])
     # A function the source calls but the machine code does not was inlined: keep its body in
     # the candidate rather than binding it, or the verifier sees a call the original never makes.
     # Everything else the source names that the binary has out-of-line is bound by address.
     kept: set[str] = set()
-    pending = [original]
+    pending = [fn.name]
     while pending:
-        for ident in set(re.findall(r"\b[A-Za-z_]\w*\b", pending.pop())) - {fn.name} - kept:
-            if ident in binary.functions and ident not in callees:
-                try:
-                    body = function_source(decl_source, ident)
-                except Skip:
-                    callees[ident] = binary.functions[ident].low
-                    continue
-                kept.add(ident)
-                pending.append(body)
-            elif ident in binary.globals:
-                globals_.setdefault(ident, binary.globals[ident].address)
+        functions, variables = unit.uses(pending.pop())
+        for name in functions - kept - callees.keys() - {fn.name}:
+            if name in unit.functions:
+                kept.add(name)
+                pending.append(name)
+            elif name in binary.functions:
+                callees[name] = binary.functions[name].low
+        for name in variables & binary.globals.keys():
+            globals_.setdefault(name, binary.globals[name].address)
     callees.pop(fn.name, None)
-    candidate, original = build_candidate(decl_source, fn.name, set(binary.functions) - kept, globals_, include_dirs)
+    declarations, definitions, declared, externs = unit.standalone(
+        fn.name, set(binary.functions) - kept, set(binary.globals))
+    for name in declared & binary.functions.keys() - callees.keys():
+        callees[name] = binary.functions[name].low  # only a table the function uses names it
+    for name in externs:
+        globals_.setdefault(name, binary.globals[name].address)
+    candidate = declarations + CALLS + definitions
     # Match candidate spellings to PLT imports (atoi→strtol, printf→__printf_chk, …).
     candidate = reconcile_candidate_imports(candidate, callees, binary)
+    if error := compile_error(candidate):
+        raise Skip(f"candidate does not compile: {error}")
     for name in globals_:
         if name in binary.globals:
             g = binary.globals[name]
@@ -1149,17 +986,10 @@ def _task(binary, fn, local, variant, binary_rel, import_prototypes, include_dir
 
     interfaces: dict = {"original_prototype": prototype(fn.die, fn.name)}
     imports = [n for n in callees if n not in binary.functions]
-    # Also probe source spellings so we can copy prototypes onto aliased binary names.
-    alias_sources = [
-        src for src, (dst, _) in (*IMPORT_ALIASES.items(), *FORTIFY_ALIASES.items())
-        if dst in imports
-    ]
-    callee_protos = import_prototypes.get(cu_source, sorted(set(imports) | set(alias_sources)))
-    for src, (dst, _) in (*IMPORT_ALIASES.items(), *FORTIFY_ALIASES.items()):
-        if dst in imports and dst not in callee_protos and src in callee_protos:
-            callee_protos[dst] = callee_protos[src].replace(f"{src}(", f"{dst}(", 1)
-        if dst in imports and dst not in callee_protos and src == "printf":
-            callee_protos.setdefault(dst, "int __printf_chk(int flag, char *fmt, ...);")
+    callee_protos = {name: text for name in imports if (text := unit.prototype(name))}
+    for name in imports:
+        if name in ALIAS_DECLARATIONS:
+            callee_protos.setdefault(name, ALIAS_DECLARATIONS[name].replace("const ", ""))
     callee_interfaces: dict[str, dict] = {}
     memory: dict[str, dict[int, int]] = {}
     for name in sorted(callees):

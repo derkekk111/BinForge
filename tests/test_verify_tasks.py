@@ -2,24 +2,27 @@
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from binforge.compile_log import compile_commands, install_shims, preprocess
+from binforge.source_unit import SourceUnit
 from binforge.verify_tasks import (
+    CALLS,
     MANIFEST,
     _format_types,
     _source_format_types,
     _widen_format_types,
-    build_candidate,
     code_generation_flags,
-    compile_command_from_database,
+    compile_error,
     dedupe,
     read_tasks,
     reconcile_candidate_imports,
-    top_level_items,
     write_tasks,
 )
 from scripts.extract_verify_tasks import collect
@@ -28,24 +31,102 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures" / "verify_tasks"
 
 
-class CandidateTests(unittest.TestCase):
-    def test_splits_top_level_items(self):
-        items = top_level_items((FIXTURE / "stats.c").read_text())
-        functions = [i.name for i in items if i.kind == "func"]
-        self.assertEqual(functions, ["bump", "clamp", "fib", "mean", "count_above", "record", "twice", "apply", "report"])
+def unit(source: str | Path) -> SourceUnit:
+    text = source if isinstance(source, str) else preprocess({"directory": str(source.parent), "arguments": ["gcc", str(source)]})
+    return SourceUnit(text.encode() if isinstance(text, str) else text)
 
-    def test_candidate_binds_other_functions_and_globals(self):
-        candidate, original = build_candidate(
-            FIXTURE / "stats.c", "count_above", {"bump", "clamp"}, {"g_threshold": 0}, [FIXTURE])
-        self.assertIn("int bump(int amount);", candidate)  # static stripped, body removed
-        self.assertIn("extern int g_threshold;", candidate)
-        self.assertNotIn("g_threshold = 10", candidate)
-        self.assertIn("#define MAX_ITEMS 16", candidate)  # local header inlined
-        self.assertIn("bump(1);", original)
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc to preprocess and check candidates")
+class CandidateTests(unittest.TestCase):
+    def standalone(self, source, target, out_of_line=(), bound=()):
+        head, body, declared, externs = unit(source).standalone(target, set(out_of_line), set(bound))
+        self.assertIsNone(compile_error(head + body), head + body)
+        return head, body, declared, externs
+
+    def test_binds_other_functions_and_globals(self):
+        head, body, declared, externs = self.standalone(
+            FIXTURE / "stats.c", "count_above", {"bump", "clamp", "count_above"}, {"g_threshold", "g_counter"})
+        self.assertIn("int bump(int amount);", head)  # static stripped, body removed
+        self.assertIn("extern int g_threshold;", head)
+        self.assertNotIn("g_counter", head)  # unused
+        self.assertIn("bump(1);", body)
+        self.assertEqual((declared, externs), ({"bump"}, {"g_threshold"}))
 
     def test_inlined_function_keeps_body(self):
-        candidate, _ = build_candidate(FIXTURE / "stats.c", "record", {"fib"}, {"g_counter": 0}, [FIXTURE])
-        self.assertIn("if (value < lo)", candidate)
+        _, body, _, _ = self.standalone(FIXTURE / "stats.c", "record", {"fib", "record"}, {"g_counter"})
+        self.assertIn("if (value < lo)", body)
+
+    def test_static_forward_declarations_are_exported(self):
+        source = "static int f(int); static int g(int); static int g(int x) { return f(x); } static int f(int x) { return x ? g(x - 1) : 0; }"
+        head, _, declared, _ = self.standalone(source, "g", {"f", "g"})
+        self.assertNotIn("static", head)
+        self.assertEqual(declared, {"f"})
+
+    def test_types_are_cut_to_what_the_function_inspects(self):
+        constants = ", ".join(f"C{i}" for i in range(100))
+        source = f"""enum big {{ {constants} }};
+            struct inner {{ int deep; }}; struct outer {{ struct inner *p; enum big kind; }};
+            typedef struct outer outer_t;
+            int is_two(outer_t *o) {{ return o->kind == C2; }}
+            struct inner *pass(struct outer *o, struct inner *i) {{ return o ? i : 0; }}
+            unsigned long size(void) {{ return sizeof(struct inner); }}
+            struct inner *next(struct inner *i) {{ return i + 1; }}"""
+        head, _, _, _ = self.standalone(source, "is_two")
+        self.assertIn("{ C0 = 0, C2 = 2, C99 = 99 }", head)
+        self.assertIn("kind", head)
+        self.assertNotIn("deep", head)
+        self.assertNotIn("kind", self.standalone(source, "pass")[0])
+        for name in ("size", "next"):
+            self.assertIn("deep", self.standalone(source, name)[0])
+
+    def test_extern_array_keeps_its_length(self):
+        head, *_ = self.standalone("static const int t[] = {1, 2, 3}; int n(void) { return sizeof t / sizeof *t; }", "n", (), {"t"})
+        self.assertIn("extern const int t[3];", head)
+
+    def test_unnamed_struct_keeps_its_body(self):
+        head, *_ = self.standalone("typedef struct {char b[6];} mac_t; mac_t *f(mac_t *m) { return m; }", "f")
+        self.assertIn("char b[6]", head)
+
+    def test_line_markers_inside_a_declaration_are_removed(self):
+        head, *_ = self.standalone('static\n# 9 "x.h" 3 4\n_Bool\n# 9 "x.h"\n on; _Bool f(void) { return on; }', "f", (), {"on"})
+        self.assertNotIn("#", head)
+
+    def test_deallocator_attribute_is_dropped(self):
+        source = "void drop(void *); void *make(int) __attribute__((malloc)) __attribute__((malloc(drop, 1))); void *f(void) { return make(1); }"
+        self.assertNotIn("drop", self.standalone(source, "f")[0])
+
+    def test_portable_prototypes(self):
+        u = unit("typedef struct s S; enum e {A}; char *f(const S *p, enum e k, const char *const *v, ...); void g(void); struct t {int x;} h(void);")
+        self.assertEqual(u.prototype("f"), "char *f(void *p, int k, char **v, ...);")
+        self.assertEqual(u.prototype("g"), "void g(void);")
+        self.assertIsNone(u.prototype("h"))
+
+    def test_aliased_import_compiles_after_its_declaration(self):
+        class _Bin:
+            imports = {0x1000: "strtol"}
+
+        head, body, *_ = unit("extern int atoi(const char *); int f(char *s) { return atoi(s); }").standalone("f", set(), set())
+        self.assertIsNone(compile_error(reconcile_candidate_imports(head + CALLS + body, {}, _Bin())))
+
+    def test_original_lines(self):
+        file, first, last = unit(FIXTURE / "stats.c").lines("bump")
+        self.assertEqual(file, str(FIXTURE / "stats.c"))
+        lines = (FIXTURE / "stats.c").read_text().splitlines()[first - 1:last]
+        self.assertIn("bump(int amount)", lines[0])
+        self.assertEqual(lines[-1], "}")
+
+    def test_shims_record_real_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "sub").mkdir()
+            (work / "sub" / "a.c").write_text("#include <stdio.h>\nint a = N;\n")
+            shims = install_shims(work, ["gcc", "no-such-compiler"], os.environ["PATH"])
+            self.assertEqual([p.name for p in shims.iterdir()], ["gcc"])
+            subprocess.run("gcc -DN=3 -MD -MF a.d -c a.c -o a.o", shell=True, check=True, cwd=work / "sub",
+                           env={**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"})
+            self.assertTrue((work / "sub" / "a.o").is_file())
+            text = preprocess(compile_commands(work)[str(work / "sub" / "a.c")])
+        self.assertIn(b"int a = 3;", text)
 
     def test_format_types(self):
         self.assertEqual(_format_types("%.8s...: %d\n", False), ["char *", "int"])
@@ -62,7 +143,7 @@ class CandidateTests(unittest.TestCase):
             imports = {0x1000: "strtol"}
 
         callees: dict = {"strtol": 0x1000}
-        candidate = "#undef _FORTIFY_SOURCE\n#define __NO_INLINE__ 1\n#include <stdlib.h>\nint main(){ return atoi(\"9\"); }\n"
+        candidate = "int main(){ return atoi(\"9\"); }\n"
         out = reconcile_candidate_imports(candidate, callees, _Bin())
         self.assertIn("#define atoi(s) ((int)strtol((s), 0, 10))", out)
         self.assertIn("strtol", callees)
@@ -74,12 +155,12 @@ class CandidateTests(unittest.TestCase):
                          ["-m64", "-O2", "-g", "-fPIE", "-fPIC", "-fno-inline", "-fstack-protector-all"])
 
 
-@unittest.skipUnless(importlib.util.find_spec("ziglang") and importlib.util.find_spec("capstone"),
-                     "needs ziglang to cross-compile x86-64 Linux ELFs")
+@unittest.skipUnless(importlib.util.find_spec("ziglang") or shutil.which("clang"), "needs a C compiler")
 class DemoPipelineTests(unittest.TestCase):
     def test_demo_extracts_tasks_from_saved_sources(self):
         with tempfile.TemporaryDirectory() as out:
-            subprocess.run([sys.executable, str(ROOT / "scripts" / "verify_tasks_demo.py"), "--out", out],
+            subprocess.run([sys.executable, str(ROOT / "scripts" / "verify_tasks_demo.py"), "--out", out,
+                            *([] if importlib.util.find_spec("ziglang") else ["--cc", "clang"])],
                            check=True, capture_output=True)
             tasks = {t["task_id"]: t for t in json.loads((Path(out) / "decompile_verify.json").read_text())}
         report = tasks["O2_pie-stats_demo-report"]
@@ -114,17 +195,6 @@ class DatasetCollectTests(unittest.TestCase):
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["tasks.json"])
             unique = list(dedupe(lambda: read_tasks(path)))
         self.assertEqual([(t["task_id"], t["same_code_in"]) for t in unique], [(0, [2]), (1, [])])
-
-    def test_compile_command_rewrites_saved_root(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            saved = Path(tmp)
-            (saved / "compile_commands.json").write_text(json.dumps([{
-                "directory": "/build/work",
-                "file": "/build/work/stats.c",
-                "arguments": ["clang", "-g", "-c", "/build/work/stats.c", "-o", "/build/work/stats.o"],
-            }]))
-            argv = compile_command_from_database(saved, "/build/work")(saved / "stats.c")
-        self.assertEqual(argv, ["clang", "-g"])
 
     def test_collect_keeps_x86_64_tasks_and_records_other_arches(self):
         with tempfile.TemporaryDirectory() as tmp:

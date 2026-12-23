@@ -7,6 +7,7 @@ import time
 import threading
 from hashlib import md5
 from dataclasses import dataclass
+from pathlib import Path
 
 from binforge import config
 from binforge.types_helper import *
@@ -20,6 +21,7 @@ from binforge.utils import (
     mkdir,
     set_env_variable,
 )
+from binforge.compile_log import install_shims
 from binforge.cmake_manager import generate_cmake_toolchain_file
 from binforge.build_monitor_state import update_variant
 from binforge.b2r2_validator import validate_binary_paths
@@ -623,6 +625,10 @@ def _compile_project_impl(
 
     make_log_path = f"{log_dir_path}/{log_prefix}_make.log"
     make_error_path = f"{log_dir_path}/{log_prefix}_make.error"
+    verify_sources_dir = None if EXTRA_DEP else os.environ.get("BINFORGE_VERIFY_SOURCES_DIR")
+    if verify_sources_dir and project.use_configure:  # CMake exports its own compile commands
+        shims = install_shims(Path(work_dir_path).resolve(), ["clang", "gcc", f"{arch_prefix}-gcc"], os.environ["PATH"])
+        command_make = f"PATH={shlex.quote(str(shims))}:$PATH {command_make}"
     command_make = f"{command_make} >{make_log_path} 2>{make_error_path}"
     command_install  = f"{command_install} >{log_dir_path}/{log_prefix}_install.log 2>{log_dir_path}/{log_prefix}_install.error"
 
@@ -774,9 +780,7 @@ def _compile_project_impl(
         logger.info(f"[RESULT] {num_compiled_bins}: {project_name} {compiler} {arch} {optmz}")
 
     ##! Keep the sources DWARF points at, for decompile-verify task extraction
-    verify_sources_dir = os.environ.get("BINFORGE_VERIFY_SOURCES_DIR")
-    if verify_sources_dir and success and not EXTRA_DEP:
-        from pathlib import Path
+    if verify_sources_dir and success:
         from binforge.verify_tasks import save_variant_sources
         variant = {
             "name": compiletype, "project": project_name, "compiler": compiler, "arch": arch,
