@@ -105,7 +105,7 @@ def main():
 
     total = len(tasks)
     if not args.no_dedupe:
-        tasks = dedupe(tasks)
+        tasks = list(dedupe(lambda: tasks))
     (args.out / "decompile_verify.json").write_text(json.dumps(tasks, indent=2))
     (args.out / "skipped.json").write_text(json.dumps(skipped, indent=2))
     print(f"{total} function instances -> {len(tasks)} tasks after dedupe; {len(skipped)} skipped "

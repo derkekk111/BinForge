@@ -23,31 +23,31 @@ import argparse
 import json
 import sys
 from collections import Counter
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from binforge.verify_tasks import dedupe, iter_saved_variants, load_variant_tasks  # noqa: E402
+from binforge.verify_tasks import dedupe, ensure_variant_tasks, iter_saved_variants, read_tasks, write_tasks  # noqa: E402
 
 
 def collect(base: Path, sources: Path, out: Path, *, dedupe_tasks: bool) -> dict:
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, list[Path]] = {}
     skipped: list[dict] = []
     variants = 0
     for saved, manifest in iter_saved_variants(sources):
         variants += 1
         variant = manifest.get("variant") or {}
         project = variant.get("project") or saved.parent.name
-        tasks, variant_skipped = load_variant_tasks(base, saved)
-        grouped.setdefault(project, []).extend(tasks)
+        tasks_path, variant_skipped = ensure_variant_tasks(base, saved)
+        grouped.setdefault(project, []).append(tasks_path)
         for item in variant_skipped:
             skipped.append({**item, "project": project, "variant": variant.get("name", saved.name)})
     out.mkdir(parents=True, exist_ok=True)
     counts = {}
-    for project, tasks in sorted(grouped.items()):
-        if dedupe_tasks:
-            tasks = dedupe(tasks)
-        (out / f"{project}.json").write_text(json.dumps(tasks))
-        counts[project] = len(tasks)
+    for project, paths in sorted(grouped.items()):
+        def read():
+            return chain.from_iterable(map(read_tasks, paths))
+        counts[project] = write_tasks(out / f"{project}.json", dedupe(read) if dedupe_tasks else read())
     (out / "skipped.json").write_text(json.dumps(skipped))
     index = {"variants": variants, "projects": counts, "tasks": sum(counts.values()),
              "skipped": len(skipped)}

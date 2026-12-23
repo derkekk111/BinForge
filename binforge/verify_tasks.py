@@ -24,7 +24,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -191,43 +193,71 @@ def variant_binaries(base: Path, manifest: dict) -> list[Path]:
     return found
 
 
-def write_variant_tasks(binaries: list[Path], saved: Path, *, original_root: str) -> list[dict]:
+def write_tasks(path: Path, tasks: Iterable[dict]) -> int:
+    """Stream ``tasks`` into a JSON array with one task per line, and return the count.
+
+    A task embeds its whole source file, so a variant's tasks can take gigabytes.
+    """
+    partial = path.with_name(path.name + ".partial")
+    count = 0
+    try:
+        with partial.open("w") as handle:
+            handle.write("[")
+            for count, task in enumerate(tasks, 1):
+                handle.write(("\n" if count == 1 else ",\n") + json.dumps(task))
+            handle.write("\n]\n")
+        partial.replace(path)  # an interrupted run must not look like a finished one
+    finally:
+        partial.unlink(missing_ok=True)
+    return count
+
+
+def read_tasks(path: Path) -> Iterator[dict]:
+    """Stream tasks from ``write_tasks`` output; any other JSON array is loaded whole."""
+    with path.open() as handle:
+        if handle.readline() != "[\n":
+            handle.seek(0)
+            yield from json.load(handle)
+            return
+        for line in handle:
+            if line != "]\n":
+                yield json.loads(line.rstrip(",\n"))
+
+
+def write_variant_tasks(binaries: list[Path], saved: Path, *, original_root: str) -> None:
     """Tasks for one x86-64 variant. Other architectures write an empty task list."""
     manifest = json.loads((saved / MANIFEST).read_text())
     variant = manifest["variant"]
     skipped: list[dict] = []
-    tasks: list[dict] = []
-    if variant.get("arch") in (None, "x86_64"):
+
+    def tasks() -> Iterator[dict]:
+        if variant.get("arch") not in (None, "x86_64"):
+            skipped.append({"binary": "", "name": "", "reason": f"unsupported arch {variant.get('arch')}"})
+            return
         prototypes = prototypes_from_saved(saved, original_root)
         for binary in binaries:
             if not binary.is_file():
                 skipped.append({"binary": str(binary), "name": "", "reason": "binary missing"})
                 continue
             try:
-                tasks += extract_tasks(
+                yield from extract_tasks(
                     binary, saved, variant=variant, binary_rel=str(binary.resolve()),
                     import_prototypes=prototypes, original_root=original_root, skipped=skipped,
                 )
             except Skip as reason:
                 skipped.append({"binary": str(binary), "name": "", "reason": str(reason)})
-    else:
-        skipped.append({"binary": "", "name": "", "reason": f"unsupported arch {variant.get('arch')}"})
-    (saved / TASKS).write_text(json.dumps(tasks))
+
+    write_tasks(saved / TASKS, tasks())
     (saved / SKIPPED).write_text(json.dumps(skipped))
-    return tasks
 
 
-def load_variant_tasks(base: Path, saved: Path) -> tuple[list[dict], list[dict]]:
-    """Use tasks written at build time, or extract them from the saved sources."""
-    manifest = json.loads((saved / MANIFEST).read_text())
-    tasks_path = saved / TASKS
-    skipped_path = saved / SKIPPED
-    if tasks_path.is_file():
-        skipped = json.loads(skipped_path.read_text()) if skipped_path.is_file() else []
-        return json.loads(tasks_path.read_text()), skipped
-    tasks = write_variant_tasks(variant_binaries(base, manifest), saved, original_root=manifest["work_dir"])
-    skipped = json.loads((saved / SKIPPED).read_text())
-    return tasks, skipped
+def ensure_variant_tasks(base: Path, saved: Path) -> tuple[Path, list[dict]]:
+    """Task file and skipped functions of one variant, extracted now unless the build did it."""
+    tasks_path, skipped_path = saved / TASKS, saved / SKIPPED
+    if not tasks_path.is_file():
+        manifest = json.loads((saved / MANIFEST).read_text())
+        write_variant_tasks(variant_binaries(base, manifest), saved, original_root=manifest["work_dir"])
+    return tasks_path, json.loads(skipped_path.read_text()) if skipped_path.is_file() else []
 
 
 def iter_saved_variants(sources: Path):
@@ -735,6 +765,7 @@ class Item:
     name: str = ""
 
 
+@lru_cache(maxsize=8)  # every function in a file needs the same split
 def top_level_items(text: str) -> list[Item]:
     """Split C source into top-level function definitions, statements and preprocessor lines."""
     items: list[Item] = []
@@ -1040,7 +1071,7 @@ def _yaml_map(title: str, items: dict[str, int]) -> str:
 
 def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary_rel: str,
                   import_prototypes: ImportPrototypes, original_root: str | None = None,
-                  include_dirs: list[Path] = (), skipped: list | None = None) -> list[dict]:
+                  include_dirs: list[Path] = (), skipped: list | None = None) -> Iterator[dict]:
     """Tasks for every out-of-line project function in ``binary_path``.
 
     ``original_root`` is the build directory recorded in DWARF; paths under it are mapped to
@@ -1055,14 +1086,12 @@ def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary
             return mapped if mapped.is_file() else None
         return None
 
-    tasks = []
     for fn in sorted(binary.functions.values(), key=lambda f: f.low):
         try:
-            tasks.append(_task(binary, fn, local, variant, binary_rel, import_prototypes, list(include_dirs)))
+            yield _task(binary, fn, local, variant, binary_rel, import_prototypes, list(include_dirs))
         except Skip as reason:
             if skipped is not None:
                 skipped.append({"binary": binary_rel, "name": fn.name, "reason": str(reason)})
-    return tasks
 
 
 def _task(binary, fn, local, variant, binary_rel, import_prototypes, include_dirs) -> dict:
@@ -1205,13 +1234,14 @@ def _task(binary, fn, local, variant, binary_rel, import_prototypes, include_dir
     }
 
 
-def dedupe(tasks: list[dict]) -> list[dict]:
-    """Keep one task per identical function body; record which variants share it."""
-    kept: dict[str, dict] = {}
-    for task in tasks:
-        first = kept.get(task["dedup_key"])
-        if first is None:
-            kept[task["dedup_key"]] = {**task, "same_code_in": []}
-        else:
-            first["same_code_in"].append(task["task_id"])
-    return list(kept.values())
+def dedupe(read: Callable[[], Iterable[dict]]) -> Iterator[dict]:
+    """Keep one task per identical function body; record which variants share it.
+
+    ``read`` is called twice, so the tasks never have to be in memory together.
+    """
+    shared: dict[str, list[str]] = {}
+    for task in read():
+        shared.setdefault(task["dedup_key"], []).append(task["task_id"])
+    for task in read():
+        if ids := shared.pop(task["dedup_key"], None):
+            yield {**task, "same_code_in": ids[1:]}

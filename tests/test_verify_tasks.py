@@ -16,8 +16,11 @@ from binforge.verify_tasks import (
     build_candidate,
     code_generation_flags,
     compile_command_from_database,
+    dedupe,
+    read_tasks,
     reconcile_candidate_imports,
     top_level_items,
+    write_tasks,
 )
 from scripts.extract_verify_tasks import collect
 
@@ -92,6 +95,26 @@ class DemoPipelineTests(unittest.TestCase):
 
 
 class DatasetCollectTests(unittest.TestCase):
+    def test_task_stream_round_trips_and_dedupes(self):
+        tasks = [{"task_id": i, "dedup_key": key, "candidate": "],\n[\n"} for i, key in enumerate("aba")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tasks.json"
+            for expected in ([], tasks):
+                self.assertEqual(write_tasks(path, iter(expected)), len(expected))
+                self.assertEqual(json.loads(path.read_text()), expected)
+                self.assertEqual(list(read_tasks(path)), expected)
+
+            def interrupted():
+                yield tasks[0]
+                raise RuntimeError
+
+            with self.assertRaises(RuntimeError):
+                write_tasks(path, interrupted())
+            self.assertEqual(list(read_tasks(path)), tasks)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["tasks.json"])
+            unique = list(dedupe(lambda: read_tasks(path)))
+        self.assertEqual([(t["task_id"], t["same_code_in"]) for t in unique], [(0, [2]), (1, [])])
+
     def test_compile_command_rewrites_saved_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             saved = Path(tmp)
