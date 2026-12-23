@@ -123,6 +123,16 @@ class CandidateTests(unittest.TestCase):
             _, _, declared, _ = self.standalone(source, "f", out_of_line)
             self.assertEqual(declared, out_of_line)
 
+    def test_edits_keywords_not_text(self):
+        source = """static int g __attribute__((section(".static;=x"))) = 1, h[] = {1, 2};
+            static __inline__ __attribute__((section("inline"), always_inline)) int k(int a[static 2]) { return a[0]; }
+            static const char *s = "\u00e9"; int f(void) { return g + k(h) + *s; }"""
+        head, *_ = self.standalone(source, "f", {"k"}, {"g", "h", "s"})
+        for text in ('extern int g __attribute__((section(".static;=x"))), h[2];', "int k(int a[static 2])",
+                     'section("inline")', "extern const char *s;"):
+            self.assertIn(text, head)
+        self.assertNotIn("always_inline", head)
+
     def test_portable_prototypes(self):
         u = unit("typedef struct s S; enum e {A}; char *f(const S *p, enum e k, const char *const *v, ...); void g(void); struct t {int x;} h(void);")
         self.assertEqual(u.prototype("f"), "char *f(void *p, int k, char **v, ...);")

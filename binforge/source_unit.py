@@ -6,9 +6,10 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Set
 from functools import cached_property
+from typing import NamedTuple
 
 from clang.cindex import CursorKind as K
-from clang.cindex import Index, StorageClass, TranslationUnitLoadError
+from clang.cindex import Index, SourceLocation, SourceRange, StorageClass, TranslationUnitLoadError
 from clang.cindex import TypeKind as T
 
 TAGS = {K.STRUCT_DECL, K.UNION_DECL, K.ENUM_DECL}
@@ -16,10 +17,8 @@ ARRAYS = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
 POINTER_ARITHMETIC = {K.BINARY_OPERATOR, K.UNARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR}
 # Smaller enums are kept whole; larger ones keep only the constants in use.
 ENUM_LIMIT = 16
-STORAGE = re.compile(r"\b(static|inline|__inline__|__inline)\b\s*|\bextern\s+(?=(?:__)?inline)")
-FORCED_INLINE = re.compile(r"__attribute__\s*\(\((?:__)?(?:gnu_inline|always_inline)(?:__)?\)\)")
-# gcc's malloc(free_function, 1) names a function the candidate may not declare.
-DEALLOCATOR = re.compile(r"\b(_*malloc_*)\s*\(\s*[A-Za-z_]\w*\s*(?:,\s*\d+\s*)?\)(?=\s*[,)])")
+INLINE = {"inline", "__inline", "__inline__"}
+FORCED_INLINE = {"gnu_inline", "always_inline"}
 LINE_MARKER = re.compile(rb'^#\s*(?:line\s+)?(\d+)\s+"((?:[^"\\]|\\.)*)".*$', re.M)
 DIRECTIVE = re.compile(r"^#.*\n?", re.M)
 PACK = re.compile(rb"^#\s*pragma\s+pack.*$", re.M)
@@ -63,11 +62,42 @@ def _portable(t, name: str = "") -> str:
     return f"{re.sub(r'\b(const|volatile|restrict)\b ?', '', t.spelling)} {name}".strip()
 
 
+class _Token(NamedTuple):
+    start: int
+    end: int
+    text: str
+    depth: int  # enclosing brackets
+    attribute: bool  # inside __attribute__((...))
+
+
+def _tokens(tu, data: bytes, start: int, end: int) -> list[_Token]:
+    file = tu.get_file(tu.spelling)
+    extent = SourceRange.from_locations(*(SourceLocation.from_offset(tu, file, o) for o in (start, end)))
+    tokens: list[_Token] = []
+    depth, attribute, resume = 0, None, start
+    for token in tu.get_tokens(extent=extent):
+        a, b = token.extent.start.offset, token.extent.end.offset
+        if not resume <= a < end:
+            continue
+        text = data[a:b].decode(errors="replace")
+        if text == "#":  # line marker
+            resume = data.find(b"\n", a) % (len(data) + 1)
+            continue
+        depth -= text in {")", "]", "}"}
+        if text in {"__attribute__", "__attribute"}:
+            attribute = depth
+        elif attribute == depth and text != "(":
+            attribute = None if text != ")" else attribute
+        tokens.append(_Token(a, b, text, depth, attribute is not None and depth > attribute))
+        depth += text in {"(", "[", "{"}
+    return tokens
+
+
 class _Chunk:
     """Top-level declarations that share text, e.g. ``typedef struct s {...} s, *p;``."""
 
-    def __init__(self, data: bytes, cursor):
-        self.data, self.cursors = data, [cursor]
+    def __init__(self, tu, data: bytes, cursor):
+        self.tu, self.data, self.cursors = tu, data, [cursor]
         self.start, self.end = cursor.extent.start.offset, cursor.extent.end.offset
         self._references: dict[tuple[bool, bool], set[tuple[int, bool]]] = {}
 
@@ -138,13 +168,65 @@ class _Chunk:
     def text(self, start: int, end: int) -> str:
         return DIRECTIVE.sub("", self.data[start:end].decode(errors="replace"))
 
+    @cached_property
+    def stop(self) -> int:
+        """End of the statement, including its semicolon."""
+        for m in re.compile(rb";").finditer(self.data, self.end):
+            if (found := _tokens(self.tu, self.data, self.end, m.end())) and found[-1].text == ";":
+                return m.end()
+        raise Unsupported("unterminated declaration")
+
+    @cached_property
+    def tokens(self) -> list[_Token]:
+        """Tokens of the statement, or of what precedes a function's body."""
+        return _tokens(self.tu, self.data, self.start, self.body.extent.start.offset if self.body else self.stop)
+
+    def _edited(self, *edits: Iterator[tuple[int, int, str]]) -> str:
+        """The text ``tokens`` covers, with each ``(start, end)`` replaced."""
+        pieces, position = [], self.start
+        for start, end, new in sorted(e for group in (*edits, self._deallocators()) for e in group):
+            pieces += [self.text(position, start), new]
+            position = end
+        return "".join(pieces) + self.text(position, self.body.extent.start.offset if self.body else self.stop)
+
+    def _deallocators(self) -> Iterator[tuple[int, int, str]]:
+        # gcc's malloc(free_function, 1) names a function the candidate may not declare.
+        for i, t in enumerate(self.tokens[:-1]):
+            opening = self.tokens[i + 1]
+            if t.attribute and t.text.strip("_") == "malloc" and opening.text == "(":
+                closing = next(c for c in self.tokens[i + 2:] if c.depth == opening.depth)
+                yield opening.start, closing.end, ""
+
+    def _linkage(self) -> Iterator[tuple[int, int, str]]:
+        """Removes what gives a function or global internal linkage."""
+        outer = {t.text for t in self.tokens if not t.depth}
+        drop = {"static"} | INLINE | ({"extern"} if outer & INLINE else set())
+        for t, following in zip(self.tokens, self.tokens[1:] + [None]):
+            if t.text in drop and not t.depth:
+                yield t.start, following.start if following else t.end, ""
+            elif t.attribute and t.text.strip("_") in FORCED_INLINE:
+                yield t.start, t.end, ""
+
+    def _initializers(self) -> Iterator[tuple[int, int, str]]:
+        outer = [(i, t) for i, t in enumerate(self.tokens) if not t.depth]
+        for i, t in outer:
+            if t.text == "=":
+                yield self.tokens[i - 1].end, next(e.start for k, e in outer if k > i and e.text in {",", ";"}), ""
+
+    def _array_sizes(self) -> Iterator[tuple[int, int, str]]:
+        # sizeof still has to work without the initializer
+        sizes = {c.location.offset: c.type.element_count for c in self.variables if c.type.kind == T.CONSTANTARRAY}
+        for name, opening, closing in zip(self.tokens, self.tokens[1:], self.tokens[2:]):
+            if name.start in sizes and (opening.text, closing.text) == ("[", "]"):
+                yield opening.end, closing.start, str(sizes[name.start])
+
     @property
     def statement(self) -> str:
-        return self.text(self.start, self.data.index(b";", self.end) + 1)
+        return self.text(self.start, self.stop)
 
     def _with_tag_body(self, body: str) -> str:
         brace = self.data.index(b"{", self.tag.location.offset if self._tag_named else self.tag.extent.start.offset)
-        return self.text(self.start, brace) + body + self.text(self.tag.extent.end.offset, self.data.index(b";", self.end) + 1)
+        return self.text(self.start, brace) + body + self.text(self.tag.extent.end.offset, self.stop)
 
     @property
     def forward(self) -> str:
@@ -158,39 +240,26 @@ class _Chunk:
             f"{k.spelling} = {k.enum_value}" for k in self.constants if k.location.offset in keep) + " }")
 
     def prototype(self, external: bool = True) -> str:
-        head = self.text(self.start, self.body.extent.start.offset)
-        if ";" in head:  # K&R parameter list
+        if any(t.text == ";" and not t.depth for t in self.tokens):  # K&R parameter list
             c = self.cursors[-1]
-            return f"{'' if external or c.storage_class.name != 'STATIC' else 'static '}{c.result_type.spelling} {c.spelling}();"
-        return (FORCED_INLINE.sub("", STORAGE.sub("", head)) if external else head).rstrip() + ";"
+            return f"{'' if external or c.storage_class != StorageClass.STATIC else 'static '}{c.result_type.spelling} {c.spelling}();"
+        return self._edited(*[self._linkage()] * external).rstrip() + ";"
 
-    def declaration(self, exported: set[str]) -> str:
+    def declaration(self, exported: Set[str]) -> str:
         """A bodyless declaration; ``exported`` functions are not static in the candidate."""
-        return STORAGE.sub("", self.statement) if self.cursors[-1].spelling in exported else self.statement
+        return self._edited(*[self._linkage()] * (self.cursors[-1].spelling in exported))
 
     @cached_property
     def variables(self) -> list:
         return [c for c in self.cursors if c.kind == K.VAR_DECL]
 
     def extern(self) -> str:
-        pieces, position = [], self.start
-        for c in self.variables:  # one statement can define several, each with an initializer
-            for value in (k for k in c.get_children() if k.kind.is_expression()):
-                equals = self.data.rfind(b"=", max(position, c.location.offset), value.extent.start.offset)
-                if equals >= 0:
-                    pieces.append(self.text(position, equals).rstrip())
-                    position = value.extent.end.offset
-        pieces.append(self.text(position, self.data.index(b";", self.end) + 1).lstrip() if pieces else self.statement)
-        text = STORAGE.sub("", "".join(pieces))
-        for c in self.variables:
-            if c.type.kind == T.CONSTANTARRAY:  # sizeof still has to work without the initializer
-                text = re.sub(rf"(\b{re.escape(c.spelling)}\s*)\[\s*\]", rf"\g<1>[{c.type.element_count}]", text, count=1)
-        return text if text.lstrip().startswith("extern") else "extern " + text
+        text = self._edited(self._linkage(), self._initializers(), self._array_sizes())
+        return text if any(t.text == "extern" and not t.depth for t in self.tokens) else "extern " + text
 
     def exported(self) -> str:
         """The function definition with external linkage."""
-        body = self.body.extent.start.offset
-        return FORCED_INLINE.sub("", STORAGE.sub("", self.text(self.start, body))) + self.text(body, self.end)
+        return self._edited(self._linkage()) + self.text(self.body.extent.start.offset, self.end)
 
 
 class SourceUnit:
@@ -198,7 +267,7 @@ class SourceUnit:
         self.data = data
         try:
             # Unsupported vendor types in system headers must not stop the parse.
-            tu = Index.create().parse("unit.i", unsaved_files=[("unit.i", data.decode("latin-1"))], args=[
+            tu = Index.create().parse("unit.i", unsaved_files=[("unit.i", data)], args=[
                 "-x", "cpp-output", "-std=gnu17", "--target=x86_64-linux-gnu", "-w", "-ferror-limit=0"])
         except TranslationUnitLoadError as error:
             raise Unsupported("source does not parse") from error
@@ -215,7 +284,7 @@ class SourceUnit:
             if self._chunks and c.extent.start.offset < self._chunks[-1].end:
                 self._chunks[-1].add(c)
             else:
-                self._chunks.append(_Chunk(data, c))
+                self._chunks.append(_Chunk(tu, data, c))
             index = len(self._chunks) - 1
             if c.kind in TAGS:
                 self._tags.setdefault(c.get_usr(), set()).add(index)
@@ -334,7 +403,7 @@ class SourceUnit:
             return re.sub(r"\n\s*\n+", "\n", "\n".join(parts) + "\n")
 
         defined = [self._chunks[i] for i in sorted(needed) if self._chunks[i].body and not external(self._chunks[i])]
-        head = DEALLOCATOR.sub(r"\1", join(text for _, text in sorted(declarations())))
+        head = join(text for _, text in sorted(declarations()))
         body = join(c.exported() if c is root else c.text(c.start, c.end) for c in defined)
         declared, variables = ({c.spelling for i in needed for c in self._chunks[i].cursors if c.kind == kind}
                                for kind in (K.FUNCTION_DECL, K.VAR_DECL))
