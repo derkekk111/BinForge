@@ -8,8 +8,8 @@ Configs (in this tree):
 
 | Config | Role |
 |--|--|
-| `config/examples/binkit-verify-x86_64.yaml` | ~51 projects × 19 compilers × 6 opts ≈ **5.8k** variants |
-| `config/examples/popcon-verify-x86_64.yaml` | ~100 projects × same matrix ≈ **11.4k** variants |
+| `config/examples/binkit-verify-x86_64.yaml` | 51 projects × 2 compilers (`gcc-13.3.0`, `clang-19.1.7`) × 2 opts (`O0`, `O2`) = **204** variants |
+| `config/examples/popcon-verify-x86_64.yaml` | 100 projects × same matrix = **400** variants |
 
 Expect **days** of compute and **hundreds of GB** of disk once toolchains and outputs are in place.
 
@@ -135,27 +135,7 @@ To validate a collected dataset later, run `python scripts/validate_binaries.py 
 
 ---
 
-### 2. (Optional) Try a small verify smoke build
-
-Confirms the verify path before the multi-day run:
-
-```bash
-export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/smoke"
-python scripts/compile.py \
-  --config config/examples/binkit-verify-smoke.yaml \
-  --base-path "$PWD/out/binkit-verify-smoke" --build
-
-python scripts/extract_verify_tasks.py \
-  --base-path "$PWD/out/binkit-verify-smoke" \
-  --sources "$PWD/out/verify-sources/smoke" \
-  --out "$PWD/out/decompile_verify/smoke"
-```
-
-GCC-only variant (no Clang): `config/examples/binkit-verify-smoke-gcc.yaml`.
-
----
-
-### 3. Paper sources
+### 2. Paper sources
 
 For paper reproduction, download `paper-sources.tar` from the Zenodo record listed in [paper sources](https://github.com/SoftSec-KAIST/BinForge/blob/main/docs/source-reproducibility.md) and place it at:
 
@@ -174,6 +154,26 @@ repo_root="$PWD"
 (cd "$HOME/archive_binforge/snapshots" && \
   sha256sum -c "$repo_root/config/source-snapshots/paper-sources.tar.sha256")
 ```
+
+---
+
+### 3. (Optional) Try a small verify smoke build
+
+Confirms the verify path before the multi-day run:
+
+```bash
+export BINFORGE_VERIFY_SOURCES_DIR="$PWD/out/verify-sources/smoke"
+python scripts/compile.py \
+  --config config/examples/binkit-verify-smoke.yaml \
+  --base-path "$PWD/out/binkit-verify-smoke" --build
+
+python scripts/extract_verify_tasks.py \
+  --base-path "$PWD/out/binkit-verify-smoke" \
+  --sources "$PWD/out/verify-sources/smoke" \
+  --out "$PWD/out/decompile_verify/smoke"
+```
+
+GCC-only variant (no Clang): `config/examples/binkit-verify-smoke-gcc.yaml`.
 
 ---
 

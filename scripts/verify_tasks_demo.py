@@ -22,7 +22,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from binforge.verify_tasks import ImportPrototypes, dedupe, extract_tasks, save_variant_sources  # noqa: E402
+from binforge.verify_tasks import dedupe, extract_tasks, save_variant_sources, unit_loader  # noqa: E402
 
 FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "verify_tasks"
 # zig turns on UBSan for unoptimized builds; BinForge toolchains do not.
@@ -55,27 +55,6 @@ def build(cc: list[str], variant: dict, work: Path) -> Path:
     return work / "stats_demo"
 
 
-def probe_command(saved: Path, original_root: str):
-    entries = json.loads((saved / "compile_commands.json").read_text())
-
-    def command(source: Path) -> list[str]:
-        for entry in entries:
-            if Path(entry["file"]).name == source.name:
-                argv, skip = [], False
-                for arg in entry["arguments"]:
-                    if skip or arg in ("-c", entry["file"]):
-                        skip = False
-                        continue
-                    if arg == "-o":
-                        skip = True
-                        continue
-                    argv.append(arg.replace(original_root, str(saved)))
-                return argv
-        raise FileNotFoundError(f"no compile command for {source}")
-
-    return command
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=Path("/tmp/vt_demo"))
@@ -100,12 +79,12 @@ def main():
         # work dir is gone here, exactly like after compile_manager's cleanup
         rel = str((bins / "stats_demo").relative_to(args.out))
         tasks += extract_tasks(args.out / rel, saved, variant=variant, binary_rel=rel,
-                               import_prototypes=ImportPrototypes(probe_command(saved, original_root)),
+                               load_unit=unit_loader(saved),
                                original_root=original_root, skipped=skipped)
 
     total = len(tasks)
     if not args.no_dedupe:
-        tasks = dedupe(tasks)
+        tasks = list(dedupe(lambda: tasks))
     (args.out / "decompile_verify.json").write_text(json.dumps(tasks, indent=2))
     (args.out / "skipped.json").write_text(json.dumps(skipped, indent=2))
     print(f"{total} function instances -> {len(tasks)} tasks after dedupe; {len(skipped)} skipped "

@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from itertools import product
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,7 +16,7 @@ from binforge.compiler_options import compiler_option_sets, option_set_slug
 from binforge.utils import load_yaml
 from binforge.build_monitor_state import read_json
 from scripts.compile import (compile_projects, load_build_config, parse_arguments,
-                             run_option_combinations, validate_structure)
+                             run_option_combinations, shuffle_projects, validate_structure)
 
 
 class CompileConfigTests(unittest.TestCase):
@@ -72,7 +73,23 @@ class CompileConfigTests(unittest.TestCase):
         project = Project("hello", str(self.root))
         with mock.patch("scripts.compile.parallel_execute_func", return_value=[True]) as run:
             compile_projects([project], ["hello"], str(self.config_path), num_jobs=2)
-        self.assertEqual(run.call_args.kwargs["max_parallel_tasks"], 2)
+        self.assertEqual(run.call_args.kwargs["executor"]._max_workers, 2)
+
+    def test_projects_build_at_the_same_time(self):
+        names = ["hello", "second"]
+        together = threading.Barrier(2, timeout=10)
+        with mock.patch("scripts.compile.parallel_execute_func",
+                        side_effect=lambda **_: [together.wait() >= 0]) as run:
+            compile_projects([Project(name, str(self.root)) for name in names], names,
+                             str(self.config_path), num_jobs=2)
+        self.assertEqual(len({id(call.kwargs["executor"]) for call in run.call_args_list}), 1)
+
+    def test_crash_in_one_project_stops_the_build(self):
+        names = [f"p{i}" for i in range(6)]
+        with mock.patch("scripts.compile.parallel_execute_func", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                compile_projects([Project(name, str(self.root)) for name in names], names,
+                                 str(self.config_path), num_jobs=2)
 
     def test_project_failure_does_not_skip_later_projects(self):
         config = load_yaml(self.config_path)
@@ -82,15 +99,35 @@ class CompileConfigTests(unittest.TestCase):
         projects = [Project(name, str(self.root)) for name in config["targets"]]
 
         with mock.patch("scripts.compile.parallel_execute_func",
-                        side_effect=([False], [True])) as run:
+                        side_effect=lambda **kwargs: [kwargs["project"].name != "hello"]) as run:
             with self.assertRaisesRegex(RuntimeError, "hello: 1 of 1"):
                 compile_projects(projects, config["targets"],
                                  str(self.config_path), num_jobs=2)
 
         self.assertEqual(run.call_count, 2)
-        self.assertEqual([call.kwargs["project"].name
-                          for call in run.call_args_list],
-                         ["hello", "second"])
+        self.assertEqual({call.kwargs["project"].name for call in run.call_args_list},
+                         {"hello", "second"})
+
+    def test_shuffle_changes_project_build_order(self):
+        with mock.patch("sys.argv", ["compile.py", "--config", "c", "--shuffle"]):
+            self.assertIsInstance(parse_arguments().shuffle, int)
+        names = [f"p{i}" for i in range(12)]
+
+        def order(seed):
+            cfg = load_yaml(self.config_path) | {"targets": names.copy(), "projects": dict.fromkeys(["dep", *names])}
+            shuffle_projects(cfg, seed)
+            projects = load_build_config(cfg, cfg["targets"], str(self.root))
+            self.assertIn("dep", [project.name for project in projects])
+            with mock.patch("scripts.compile.parallel_execute_func", return_value=[True]) as run:
+                compile_projects(projects, cfg["targets"], str(self.config_path), num_jobs=1)
+            built = [call.kwargs["project"].name for call in run.call_args_list]
+            self.assertEqual(built, cfg["targets"])
+            return built
+
+        self.assertEqual(sorted(order(1)), sorted(names))
+        self.assertEqual(order(1), order(1))
+        self.assertNotEqual(order(1), order(2))
+        self.assertNotEqual(order(1), names)
 
     def test_num_jobs_must_be_positive(self):
         project = Project("hello", str(self.root))

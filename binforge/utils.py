@@ -9,7 +9,8 @@ from colorama import Fore, Style
 from threading import Thread
 from subprocess import Popen, DEVNULL, PIPE
 from dataclasses import dataclass
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import Executor, ProcessPoolExecutor
+from contextlib import nullcontext
 
 from binforge.types_helper import *
 from binforge.logging_helper import *
@@ -164,6 +165,7 @@ def parallel_execute_func(
     dynamic_values_list: list[Any],
     dynamic_arg_name: str = "arg_name",
     max_parallel_tasks: int = 10,
+    executor: Executor | None = None,
     **kwargs
 ) -> list[Any]:
     # Extract the function's signature to identify valid arguments
@@ -173,31 +175,14 @@ def parallel_execute_func(
     # Filter keyword arguments to include only those valid for the function
     static_args = {key: value for key, value in kwargs.items() if key in valid_args}
 
-    results = [None] * len(dynamic_values_list)
-    items = iter(enumerate(dynamic_values_list))
-    with ProcessPoolExecutor(max_workers=max_parallel_tasks) as executor:
-        pending = {}
-
-        def submit_next() -> bool:
-            try:
-                index, item = next(items)
-            except StopIteration:
-                return False
-            kwargs_with_dynamic_arg = {**static_args, dynamic_arg_name: item}
-            pending[executor.submit(func, **kwargs_with_dynamic_arg)] = index
-            return True
-
-        for _ in range(min(max_parallel_tasks, len(dynamic_values_list))):
-            submit_next()
-
-        while pending:
-            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in completed:
-                results[pending.pop(future)] = future.result()
-            for _ in completed:
-                submit_next()
-
-    return results
+    with nullcontext(executor) if executor else ProcessPoolExecutor(max_workers=max_parallel_tasks) as pool:
+        futures = [pool.submit(func, **static_args, **{dynamic_arg_name: item}) for item in dynamic_values_list]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
 
 
 ##! ========== LOGGING ==========
