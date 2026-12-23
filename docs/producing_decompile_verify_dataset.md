@@ -2,7 +2,7 @@
 
 Rebuild the BinForge **BinKit** and **Popcon** binaries for **x86_64** with DWARF debug info, keep the source files those binaries reference, and extract one decompile-verify task JSON file per project.
 
-Run this on a **Linux amd64** machine (or a native x86_64 VM). A full matrix is about 51 BinKit projects and 100 Popcon projects, each built with 19 compilers and 6 optimization levels (roughly 5.8k and 11.4k variants). Plan on days of compute and hundreds of gigabytes of disk once toolchains and outputs are on disk. An Apple Silicon host under QEMU is only suitable for the smoke test below.
+Run this on a **Linux amd64** machine (or a native x86_64 VM). A full matrix is about 51 BinKit projects and 100 Popcon projects, each built with `gcc-13.3.0` and `clang-19.1.7` at `-O0` and `-O2` (204 and 400 variants). Extend `build.compiler` and `build.opti` in the configs to widen it. Plan on days of compute and hundreds of gigabytes of disk once toolchains and outputs are on disk. An Apple Silicon host under QEMU is only suitable for the smoke test below.
 
 All commands run from the repository root. In the example container that path is `/workspace/BinForge`.
 
@@ -27,8 +27,8 @@ Changes on top of upstream:
 | `binforge/compile_manager.py` | When `BINFORGE_VERIFY_SOURCES_DIR` is set, records compile commands and saves the original and preprocessed sources before the build tree is deleted. For x86_64 it also writes the per-variant tasks. |
 | `binforge/config.py` | `BINFORGE_NUM_JOBS` and `BINFORGE_MAX_JOBS` override the default job count. |
 | `requirements.txt` | Adds `pyelftools` and `capstone` for DWARF parsing and x86-64 disassembly, and `libclang` for trimming sources. |
-| `config/examples/binkit-verify-x86_64.yaml` | Full BinKit x86_64 matrix. |
-| `config/examples/popcon-verify-x86_64.yaml` | Full Popcon x86_64 matrix. |
+| `config/examples/binkit-verify-x86_64.yaml` | All BinKit projects, x86_64, `gcc-13.3.0` and `clang-19.1.7`, `-O0` and `-O2`. |
+| `config/examples/popcon-verify-x86_64.yaml` | All Popcon projects, x86_64, same compilers and levels. |
 | `config/examples/binkit-verify-smoke.yaml` | Small smoke matrix (`spell`, `macchanger`). |
 | `config/examples/binkit-verify-smoke-gcc.yaml` | Same smoke matrix, GCC only. |
 | `config/examples/gcc_toolchain_x86_64.yaml` | GCC 8.5.0–13.3.0 built for x86_64 only. |
@@ -55,8 +55,8 @@ Configs used:
 
 | Config | Role |
 |--|--|
-| `config/examples/binkit-verify-x86_64.yaml` | Full BinKit x86_64 matrix |
-| `config/examples/popcon-verify-x86_64.yaml` | Full Popcon x86_64 matrix |
+| `config/examples/binkit-verify-x86_64.yaml` | All BinKit projects, `gcc-13.3.0` and `clang-19.1.7`, `-O0` and `-O2` |
+| `config/examples/popcon-verify-x86_64.yaml` | All Popcon projects, same compilers and levels |
 | `config/examples/binkit-verify-smoke.yaml` | Two projects, `gcc-13.3.0` and `clang-19.1.7`, `-O0` and `-O2` |
 | `config/examples/binkit-verify-smoke-gcc.yaml` | Same smoke set, GCC only |
 | `config/examples/gcc_toolchain_x86_64.yaml` | GCC 8.5.0–13.3.0 for x86_64 only |

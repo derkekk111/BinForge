@@ -8,8 +8,8 @@ Configs (in this tree):
 
 | Config | Role |
 |--|--|
-| `config/examples/binkit-verify-x86_64.yaml` | ~51 projects × 19 compilers × 6 opts ≈ **5.8k** variants |
-| `config/examples/popcon-verify-x86_64.yaml` | ~100 projects × same matrix ≈ **11.4k** variants |
+| `config/examples/binkit-verify-x86_64.yaml` | 51 projects × 2 compilers (`gcc-13.3.0`, `clang-19.1.7`) × 2 opts (`O0`, `O2`) = **204** variants |
+| `config/examples/popcon-verify-x86_64.yaml` | 100 projects × same matrix = **400** variants |
 
 Expect **days** of compute and **hundreds of GB** of disk once toolchains and outputs are in place.
 
