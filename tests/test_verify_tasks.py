@@ -16,6 +16,7 @@ from binforge.verify_tasks import (
     CALLS,
     MANIFEST,
     _format_types,
+    _load_binary,
     _source_format_types,
     _widen_format_types,
     code_generation_flags,
@@ -90,6 +91,39 @@ class CandidateTests(unittest.TestCase):
     def test_kinds_missing_from_the_python_binding(self):
         self.standalone("enum __attribute__((flag_enum)) e { A = 1, B = 2 }; int f(enum e x) { return x & B; }", "f")
         self.standalone("_Float16 half(_Float16 x) { return x / 2; }", "half")
+
+    def test_c23_keywords(self):
+        source = """static_assert(sizeof(int) == 4); bool flip(bool x); void *none(void) { return nullptr; }
+            bool both(bool a, bool *b) { return a && *b ? true : flip(false); }"""
+        self.standalone(source, "none")
+        head, *_ = self.standalone(source, "both", {"flip"})
+        self.assertNotIn("nullptr", head)  # unused
+        self.assertEqual(unit(source).prototype("flip"), "_Bool flip(_Bool x);")
+
+    def test_standard_comes_from_the_compile_arguments(self):
+        def head(*arguments):
+            source = b"int f(void) { return 0; } int g(void) { return true; }"
+            return SourceUnit(source, ["gcc", *arguments, "-c", "a.c"]).standalone("g", set(), set())[0]
+        self.assertIn("#define true 1", head("-std=gnu99", "-std=gnu2x"))  # the last one counts
+        self.assertNotIn("#define", head("-std=gnu2x", "-std=gnu99"))
+
+    def test_compile_arguments_are_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = (Path(tmp) / "work").resolve()
+            work.mkdir()
+            (work / "a.c").write_text("bool f(bool x) { return x ? true : false; }")
+            command = ["gcc", "-g", "-std=gnu2x", "-c", "a.c"]
+            subprocess.run([*command, "-o", "a.o"], cwd=work, check=True)
+            (work / "compile_commands.json").write_text(json.dumps([{"directory": str(work), "file": "a.c", "arguments": command}]))
+            saved = save_variant_sources([work / "a.o"], work, Path(tmp) / "saved", {"name": "v", "cflags": "-g"})
+            self.assertEqual(json.loads((saved / MANIFEST).read_text())["arguments"], {str(work / "a.c"): command})
+            head, body, *_ = unit_loader(saved)(str(work / "a.c")).standalone("f", set(), set())
+        self.assertIsNone(compile_error(head + body))
+
+    def test_c17_source_may_define_c23_keywords(self):
+        source = "typedef int bool; enum { false, true }; bool f(x) int x; { return x ? true : false; }"
+        head, *_ = self.standalone(source, "f")
+        self.assertNotIn("#define", head)
 
     def test_unnamed_struct_keeps_its_body(self):
         head, *_ = self.standalone("typedef struct {char b[6];} mac_t; mac_t *f(mac_t *m) { return m; }", "f")
@@ -252,6 +286,39 @@ class SameNameTests(unittest.TestCase):
                     variables.add(tasks["step", f]["bindings"])
                     self.assertIn(f"+= {number}", tasks["step", f]["candidate"])
                 self.assertEqual(len(variables), 2)
+
+
+def extract(source: str, *flags: str, compiler: str = "gcc", output: str = "a.o"):
+    """Tasks by name, skipped functions, and the loaded binary for one source file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = (Path(tmp) / "work").resolve()
+        work.mkdir()
+        (work / "a.c").write_text(source)
+        binary, compile_ = work / output, [compiler, "-g", *flags]
+        subprocess.run([*compile_, "a.c", "-o", str(binary)], cwd=work, check=True)
+        (work / "compile_commands.json").write_text(json.dumps(
+            [{"directory": str(work), "file": "a.c", "arguments": [*compile_, "-c", "a.c"]}]))
+        saved = save_variant_sources([binary], work, Path(tmp) / "saved", variant := {"name": "v", "cflags": " ".join(["-g", *flags])})
+        skipped = []
+        tasks = {t["name"]: t for t in extract_tasks(
+            binary, saved, variant=variant, binary_rel="a", load_unit=unit_loader(saved),
+            original_root=str(work), skipped=skipped)}
+        return tasks, skipped, _load_binary(binary)
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+class SharedLibraryTests(unittest.TestCase):
+    def test_calls_to_own_functions_through_the_plt(self):
+        source = """int leaf(int x) { return x * 3; }
+            static __attribute__((noinline)) int hidden(int x) { return x ^ 5; }
+            int caller(int x) { return leaf(x) + hidden(x) + 1; }
+            int again(int x) { extern int self(int) __asm__("again"); return x ? self(x - 1) * x : 1; }"""
+        tasks, skipped, binary = extract(source, "-O0", "-fPIC", "-fplt", "-shared", output="liba.so")
+        stub = next(a for a, name in binary.imports.items() if name == "leaf")
+        self.assertIn(f'leaf: "{0x400000 + stub:#x}"', tasks["caller"]["bindings"])
+        self.assertIn(f'hidden: "{tasks["hidden"]["function_address"]}"', tasks["caller"]["bindings"])
+        self.assertIn("int leaf(int x)", tasks["caller"]["interfaces"])
+        self.assertEqual([(s["name"], s["reason"]) for s in skipped], [("again", "recursive call through the PLT")])
 
 
 class DatasetCollectTests(unittest.TestCase):

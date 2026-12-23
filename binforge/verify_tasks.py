@@ -146,21 +146,25 @@ def save_variant_sources(binaries: list[Path], work_dir: Path, dest: Path, varia
                 (dest / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, dest / relative)
                 copied.append(str(relative))
-    units = _save_units(binaries, work_dir, dest)
+    units, arguments = _save_units(binaries, work_dir, dest)
     manifest = {
         "work_dir": str(work_dir),
         "variant": {**variant, "codegen_flags": code_generation_flags(variant.get("cflags", ""))},
         "binaries": [Path(b).name for b in binaries],
         "sources": sorted(copied),
         "units": units,
+        "arguments": arguments,
     }
     dest.mkdir(parents=True, exist_ok=True)
     (dest / MANIFEST).write_text(json.dumps(manifest, indent=2))
     return dest
 
 
-def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, str]:
-    """Preprocess each compiled file of ``binaries``. Maps its DWARF path to the saved copy."""
+def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Preprocess each compiled file of ``binaries``.
+
+    Returns the saved copy and the compiler arguments for each DWARF path.
+    """
     commands = compile_commands(work_dir)
     (dest / UNITS).mkdir(parents=True, exist_ok=True)
     units: dict[str, str] = {}
@@ -170,18 +174,19 @@ def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, s
             if entry is not None and (text := preprocess(entry)) is not None:
                 units[path] = f"{UNITS}/{len(units)}.i.gz"
                 (dest / units[path]).write_bytes(gzip.compress(text, 6))
-    return units
+    return units, {path: commands[os.path.realpath(path)]["arguments"] for path in units}
 
 
 def unit_loader(saved: Path) -> Callable[[str], RememberedUnit]:
     """Saved units by DWARF path. Only the last few stay parsed."""
-    units = json.loads((saved / MANIFEST).read_text()).get("units", {})
+    manifest = json.loads((saved / MANIFEST).read_text())
+    units, arguments = manifest.get("units", {}), manifest.get("arguments", {})
 
     @lru_cache(maxsize=2)
     def parse(path: str) -> SourceUnit:
         if path not in units:
             raise Skip("no preprocessed source for this file")
-        return SourceUnit(gzip.decompress((saved / units[path]).read_bytes()))
+        return SourceUnit(gzip.decompress((saved / units[path]).read_bytes()), arguments.get(path, ()))
 
     return cache(lambda path: RememberedUnit(lambda: parse(path)))
 
@@ -344,7 +349,7 @@ def c_decl(t, name: str = "", portable: bool = False) -> str:
     if t is None:
         return f"void {name}".strip()
     if t.tag == BASE:
-        return f"{_name(t)} {name}".strip()
+        return f"{'_Bool' if _name(t) == 'bool' else _name(t)} {name}".strip()  # C23 spells it bool
     if t.tag == TYPEDEF:
         return c_decl(_type(t), name, True) if portable else f"{_name(t)} {name}".strip()
     if t.tag in KEYWORD:
@@ -974,14 +979,19 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     globals_: dict[str, int] = {}
     global_types: dict[str, dict] = {}
     for name, targets in facts.targets.items():
-        if name in scope.functions and targets != {scope.functions[name].low} or \
-                len(targets) > 1 and not targets <= binary.imports.keys():
+        defined = scope.functions.get(name)
+        # A shared library calls its own external functions through the PLT too.
+        stubs = targets <= binary.imports.keys()
+        if stubs and defined is fn:
+            raise Skip("recursive call through the PLT")
+        if defined and not (defined.external if stubs else targets == {defined.low}) or len(targets) > 1 and not stubs:
             raise Skip("call to a function whose name is ambiguous")
         callees[name] = min(targets)
     for address in facts.referenced:
         name = binary.symbols.get(address)
         if name in scope.functions and scope.functions[name].low == address:
-            callees[name] = address  # function pointer taken
+            if callees.setdefault(name, address) != address:  # function pointer taken
+                raise Skip("function both called through the PLT and used by address")
             continue
         for g in global_by_addr:
             if g.address <= address < g.address + g.size:

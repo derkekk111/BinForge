@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterator, Set
+from collections.abc import Callable, Iterator, Sequence, Set
 from functools import cached_property
 from typing import NamedTuple
 
 from clang.cindex import CursorKind as K
-from clang.cindex import Index, SourceLocation, SourceRange, StorageClass, TranslationUnitLoadError
+from clang.cindex import Diagnostic, Index, SourceLocation, SourceRange, StorageClass, TranslationUnitLoadError
 from clang.cindex import TypeKind as T
 
 # libclang returns kinds its Python binding does not list, such as the flag_enum attribute
@@ -28,6 +28,12 @@ FORCED_INLINE = {"gnu_inline", "always_inline"}
 LINE_MARKER = re.compile(rb'^#\s*(?:line\s+)?(\d+)\s+"((?:[^"\\]|\\.)*)".*$', re.M)
 DIRECTIVE = re.compile(r"^#.*\n?", re.M)
 PACK = re.compile(rb"^#\s*pragma\s+pack.*$", re.M)
+# C23 keywords, spelled for the C17 compiler that checks candidates.
+C23 = {
+    "bool": "_Bool", "true": "1", "false": "0", "nullptr": "((void *)0)", "static_assert": "_Static_assert",
+    "thread_local": "_Thread_local", "alignas": "_Alignas", "alignof": "_Alignof",
+}
+C23_WORD = re.compile(rf"\b(?:{'|'.join(C23)})\b")
 
 
 class Unsupported(Exception):
@@ -65,7 +71,8 @@ def _portable(t, name: str = "") -> str:
         return f"int {name}".strip()
     if t.kind == T.RECORD or t.kind in ARRAYS:
         raise Unsupported("aggregate passed by value")
-    return f"{re.sub(r'\b(const|volatile|restrict)\b ?', '', t.spelling)} {name}".strip()
+    spelling = "_Bool" if t.kind == T.BOOL else re.sub(r"\b(const|volatile|restrict)\b ?", "", t.spelling)
+    return f"{spelling} {name}".strip()
 
 
 class _Token(NamedTuple):
@@ -268,16 +275,28 @@ class _Chunk:
         return self._edited(self._linkage()) + self.text(self.body.extent.start.offset, self.end)
 
 
+def _parse(data: bytes, standard: str) -> tuple[int, object]:
+    """Number of errors, and the parsed source."""
+    try:
+        # Unsupported vendor types in system headers must not stop the parse.
+        tu = Index.create().parse("unit.i", unsaved_files=[("unit.i", data)], args=[
+            "-x", "cpp-output", f"-std={standard}", "--target=x86_64-linux-gnu", "-w", "-ferror-limit=0"])
+    except TranslationUnitLoadError as error:
+        raise Unsupported("source does not parse") from error
+    return sum(d.severity >= Diagnostic.Error for d in tu.diagnostics), tu
+
+
 class SourceUnit:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, arguments: Sequence[str] = ()):
+        """``arguments`` compiled the source. Without a -std among them, the standard with fewer errors is used."""
         self.data = data
-        try:
-            # Unsupported vendor types in system headers must not stop the parse.
-            tu = Index.create().parse("unit.i", unsaved_files=[("unit.i", data)], args=[
-                "-x", "cpp-output", "-std=gnu17", "--target=x86_64-linux-gnu", "-w", "-ferror-limit=0"])
-        except TranslationUnitLoadError as error:
-            raise Unsupported("source does not parse") from error
-        self._tu = tu
+        standard = next((a.removeprefix("-std=") for a in reversed(arguments) if a.startswith("-std=")), None)
+        errors, tu = _parse(data, standard or "gnu17")
+        if standard is None and errors and C23_WORD.search(data.decode(errors="replace")):
+            c23_errors, c23_tu = _parse(data, "gnu23")
+            if c23_errors < errors:
+                standard, tu = "gnu23", c23_tu
+        self._c23, self._tu = (standard or "").endswith(("23", "2x")), tu
         self._chunks: list[_Chunk] = []
         self._tags: dict[str, set[int]] = {}
         self.functions: dict[str, int] = {}
@@ -411,6 +430,9 @@ class SourceUnit:
         defined = [self._chunks[i] for i in sorted(needed) if self._chunks[i].body and not external(self._chunks[i])]
         head = join(text for _, text in sorted(declarations()))
         body = join(c.exported() if c is root else c.text(c.start, c.end) for c in defined)
+        if self._c23:
+            words = sorted(set(C23_WORD.findall(head + body)))
+            head = "".join(f"#define {word} {C23[word]}\n" for word in words) + head
         declared, variables = ({c.spelling for i in needed for c in self._chunks[i].cursors if c.kind == kind}
                                for kind in (K.FUNCTION_DECL, K.VAR_DECL))
         return head, body, declared - {c.cursors[-1].spelling for c in defined}, variables
