@@ -30,16 +30,29 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, cached_property, lru_cache
+from itertools import count
 from pathlib import Path
 from typing import NamedTuple
 
 import yaml
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
+from elftools.common.exceptions import ELFError
+from elftools.dwarf.dwarf_expr import DWARFExprParser
+from elftools.dwarf.ranges import BaseAddressEntry
 from elftools.elf.elffile import ELFFile
+from elftools.elf.enums import ENUM_RELOC_TYPE_x64
+from elftools.elf.relocation import RelocationHandler
 
-from binforge.compile_log import compile_commands, preprocess
+from binforge.compile_log import compile_commands, distinct_sources
 from binforge.source_unit import RememberedUnit, SourceUnit, Unsupported
+
+# pyelftools rejects an object file whose debug info has thread-local offsets. They are not
+# needed here, so leave them unrelocated.
+_RECIPES = RelocationHandler._RELOCATION_RECIPES_X64
+for _bits in (32, 64):
+    _RECIPES.setdefault(ENUM_RELOC_TYPE_x64[f"R_X86_64_DTPOFF{_bits}"],
+                        _RECIPES[ENUM_RELOC_TYPE_x64["R_X86_64_NONE"]]._replace(bytesize=_bits // 8))
 
 ANGR_BASE = 0x400000
 MANIFEST = "verify_manifest.json"
@@ -146,49 +159,83 @@ def save_variant_sources(binaries: list[Path], work_dir: Path, dest: Path, varia
                 (dest / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, dest / relative)
                 copied.append(str(relative))
-    units, arguments = _save_units(binaries, work_dir, dest)
     manifest = {
         "work_dir": str(work_dir),
         "variant": {**variant, "codegen_flags": code_generation_flags(variant.get("cflags", ""))},
         "binaries": [Path(b).name for b in binaries],
         "sources": sorted(copied),
-        "units": units,
-        "arguments": arguments,
+        "units": _save_units(binaries, work_dir, dest),
     }
     dest.mkdir(parents=True, exist_ok=True)
     (dest / MANIFEST).write_text(json.dumps(manifest, indent=2))
     return dest
 
 
-def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> tuple[dict[str, str], dict[str, list[str]]]:
+def _save_units(binaries: list[Path], work_dir: Path, dest: Path) -> dict[str, list[dict]]:
     """Preprocess each compiled file of ``binaries``.
 
-    Returns the saved copy and the compiler arguments for each DWARF path.
+    Returns, for each DWARF path, the versions of the file that were compiled. Where there
+    are several, each lists the signatures of its object files.
     """
     commands = compile_commands(work_dir)
     (dest / UNITS).mkdir(parents=True, exist_ok=True)
-    units: dict[str, str] = {}
-    for binary in binaries:
-        for path in _compiled_files(binary) - units.keys():
-            entry = commands.get(os.path.realpath(path))
-            if entry is not None and (text := preprocess(entry)) is not None:
-                units[path] = f"{UNITS}/{len(units)}.i.gz"
-                (dest / units[path]).write_bytes(gzip.compress(text, 6))
-    return units, {path: commands[os.path.realpath(path)]["arguments"] for path in units}
+    units: dict[str, list[dict]] = {}
+    number = count()
+    for path in sorted(set().union(*map(_compiled_files, binaries))):
+        source = os.path.realpath(path)
+        versions = distinct_sources(commands.get(source, ()))
+        for text, entries in versions:
+            file = f"{UNITS}/{next(number)}.i.gz"
+            (dest / file).write_bytes(gzip.compress(text, 6))
+            units.setdefault(path, []).append({
+                "file": file, "arguments": entries[0]["arguments"],
+                "signatures": sorted(set().union(*(_object_signatures(Path(e["output"]), source) for e in entries)))
+                if len(versions) > 1 else []})
+    return units
 
 
-def unit_loader(saved: Path) -> Callable[[str], RememberedUnit]:
-    """Saved units by DWARF path. Only the last few stay parsed."""
-    manifest = json.loads((saved / MANIFEST).read_text())
-    units, arguments = manifest.get("units", {}), manifest.get("arguments", {})
+def _signature(functions: Iterable[tuple[str, int]]) -> str:
+    """Identifies compiled code by the name and size of each function."""
+    return hashlib.sha256(repr(sorted(functions)).encode()).hexdigest()
+
+
+def _object_signatures(path: Path, source: str) -> set[str]:
+    """Signatures of the code that ``path`` holds for ``source``."""
+    if not path.is_file():
+        return set()
+    with path.open("rb") as handle:
+        try:
+            elf = ELFFile(handle)
+            dwarf = elf.get_dwarf_info() if elf.has_dwarf_info() else None
+        except ELFError:
+            return set()
+        return {_signature((name, _size(parts)) for die in cu.get_top_DIE().iter_children()
+                           if die.tag == "DW_TAG_subprogram" and (name := _name(die)) and (parts := _code_ranges(die, dwarf)))
+                for cu in (dwarf.iter_CUs() if dwarf else ()) if os.path.realpath(_unit_path(cu.get_top_DIE())) == source}
+
+
+def unit_loader(saved: Path) -> Callable[..., RememberedUnit]:
+    """Saved units by DWARF path and code signature. Only the last few stay parsed."""
+    units = json.loads((saved / MANIFEST).read_text()).get("units", {})
 
     @lru_cache(maxsize=2)
-    def parse(path: str) -> SourceUnit:
-        if path not in units:
-            raise Skip("no preprocessed source for this file")
-        return SourceUnit(gzip.decompress((saved / units[path]).read_bytes()), arguments.get(path, ()))
+    def parse(path: str, index: int) -> SourceUnit:
+        version = units[path][index]
+        return SourceUnit(gzip.decompress((saved / version["file"]).read_bytes()), version["arguments"])
 
-    return cache(lambda path: RememberedUnit(lambda: parse(path)))
+    remembered = cache(lambda path, index: RememberedUnit(lambda: parse(path, index)))
+
+    def load(path: str, signature: str = "") -> RememberedUnit:
+        versions = units.get(path, [])
+        match [i for i, version in enumerate(versions) if len(versions) == 1 or signature in version["signatures"]]:
+            case [index]:
+                return remembered(path, index)
+            case []:
+                raise Skip("no compiled version of the source file matches the binary" if versions
+                           else "no preprocessed source for this file")
+        raise Skip("several compiled versions of the source file match the binary")
+
+    return load
 
 
 def variant_binaries(base: Path, manifest: dict) -> list[Path]:
@@ -423,11 +470,21 @@ class Function:
     name: str
     die: object
     cu: object
-    low: int
-    high: int
+    parts: list[tuple[int, int]]  # address ranges, entry first; gcc moves cold code to a second one
     decl_file: str
     decl_line: int
     external: bool
+
+    @property
+    def low(self) -> int:
+        return self.parts[0][0]
+
+    @property
+    def size(self) -> int:
+        return _size(self.parts)
+
+    def contains(self, address: int) -> bool:
+        return any(start <= address < end for start, end in self.parts)
 
 
 @dataclass
@@ -478,6 +535,16 @@ class Binary:
     def _scopes(self) -> dict[int, Scope]:
         return {}
 
+    def signature(self, cu_offset: int) -> str:
+        return self._signatures[cu_offset]
+
+    @cached_property
+    def _signatures(self) -> dict[int, str]:
+        units: dict[int, list[tuple[str, int]]] = {}
+        for f in self.functions:
+            units.setdefault(f.cu.cu_offset, []).append((f.name, f.size))
+        return {offset: _signature(functions) for offset, functions in units.items()}
+
     @cached_property
     def repeated_names(self) -> set[str]:
         return {name for name, count in Counter(f.name for f in self.functions).items() if count > 1}
@@ -491,6 +558,23 @@ class Binary:
         """Mapped sections; pyelftools re-parses every header on each iteration."""
         return [(s["sh_addr"], s["sh_addr"] + s["sh_size"], s) for s in self.elf.iter_sections() if s["sh_addr"]]
 
+    @cached_property
+    def got(self) -> dict[int, int]:
+        """GOT slot -> address in this file that the loader puts there."""
+        relocations = self.elf.get_section_by_name(".rela.dyn")
+        if relocations is None:
+            return {}
+        symbols = self.elf.get_section(relocations["sh_link"])
+        slots = {}
+        for r in relocations.iter_relocations():
+            section = self.section_of(r["r_offset"])
+            if section is None or not section.name.startswith(".got"):
+                continue  # a pointer in the program's own data
+            symbol = symbols.get_symbol(r["r_info_sym"]) if r["r_info_sym"] else None
+            if symbol is None or symbol["st_shndx"] != "SHN_UNDEF":
+                slots[r["r_offset"]] = r["r_addend"] + (symbol["st_value"] if symbol else 0)
+        return slots
+
     def section_of(self, address: int):
         return next((section for start, end, section in self._sections if start <= address < end), None)
 
@@ -500,6 +584,40 @@ class Binary:
             return b""
         offset = address - section["sh_addr"]
         return section.data()[offset:offset + size]
+
+
+def _size(parts: list[tuple[int, int]]) -> int:
+    return sum(end - start for start, end in parts)
+
+
+def _code_ranges(die, dwarf) -> list[tuple[int, int]]:
+    if "DW_AT_low_pc" in die.attributes:
+        low, high = die.attributes["DW_AT_low_pc"].value, die.attributes["DW_AT_high_pc"]
+        return [(low, high.value if high.form == "DW_FORM_addr" else low + high.value)]
+    if "DW_AT_ranges" not in die.attributes:
+        return []
+    low = die.cu.get_top_DIE().attributes.get("DW_AT_low_pc")
+    base, found = low.value if low else 0, []
+    for entry in dwarf.range_lists().get_range_list_at_offset(die.attributes["DW_AT_ranges"].value, die.cu):
+        if isinstance(entry, BaseAddressEntry):
+            base = entry.base_address
+        else:
+            offset = 0 if entry.is_absolute else base
+            found.append((entry.begin_offset + offset, entry.end_offset + offset))
+    return found
+
+
+def _static_address(die, dwarf) -> int | None:
+    """Address of a variable that has a fixed one."""
+    location = die.attributes.get("DW_AT_location")
+    if location is None or not isinstance(location.value, list):
+        return None
+    match [(op.op_name, *op.args) for op in DWARFExprParser(die.cu.structs).parse_expr(location.value)]:
+        case [("DW_OP_addr", address)]:
+            return address
+        case [("DW_OP_addrx", index)]:
+            return dwarf.get_addr(die.cu, index)
+    return None
 
 
 def _load_binary(path: Path) -> Binary:
@@ -533,21 +651,17 @@ def _load_binary(path: Path) -> Binary:
             name = _name(die)
             if not name:
                 continue
-            if die.tag == "DW_TAG_subprogram" and "DW_AT_low_pc" in die.attributes:
-                low = die.attributes["DW_AT_low_pc"].value
-                high_attr = die.attributes["DW_AT_high_pc"]
-                high = high_attr.value if high_attr.form == "DW_FORM_addr" else low + high_attr.value
+            if die.tag == "DW_TAG_subprogram" and (parts := _code_ranges(die, dwarf)):
                 spec = die
                 for key in ("DW_AT_abstract_origin", "DW_AT_specification"):
                     if key in spec.attributes:
                         spec = spec.get_DIE_from_attribute(key)
                 file, line = decl(spec)
-                binary.functions.append(Function(name, spec, cu, low, high, file, line, "DW_AT_external" in spec.attributes))
+                binary.functions.append(Function(name, spec, cu, parts, file, line, "DW_AT_external" in spec.attributes))
             elif die.tag == "DW_TAG_variable":
-                location = die.attributes.get("DW_AT_location")
-                if location is None or not isinstance(location.value, list) or len(location.value) != 9 or location.value[0] != 0x03:
-                    continue  # only DW_OP_addr <addr>
-                address = int.from_bytes(bytes(location.value[1:9]), "little")
+                address = _static_address(die, dwarf)
+                if address is None:
+                    continue
                 spec = die.get_DIE_from_attribute("DW_AT_specification") if "DW_AT_specification" in die.attributes else die
                 file, line = decl(spec)
                 try:
@@ -622,13 +736,14 @@ class CodeFacts:
 def analyze_code(binary: Binary, fn: Function) -> CodeFacts:
     md = Cs(CS_ARCH_X86, CS_MODE_64)
     md.detail = True
-    code = binary.read(fn.low, fn.high - fn.low)
     facts = CodeFacts()
     rodata = binary.elf.get_section_by_name(".rodata")
     in_rodata = (lambda a: rodata["sh_addr"] <= a < rodata["sh_addr"] + rodata["sh_size"]) if rodata else (lambda a: False)
     tracked: dict[str, int] = {}  # 64-bit register -> .rodata address it holds
     shape = hashlib.sha256()
-    for insn in md.disasm(code, fn.low):
+    for start, insn in ((start, insn) for start, end in fn.parts for insn in md.disasm(binary.read(start, end - start), start)):
+        if insn.address == start:
+            tracked.clear()
         facts.instructions += 1
         tokens = [insn.mnemonic]
         address_operand = None
@@ -651,10 +766,10 @@ def analyze_code(binary: Binary, fn: Function) -> CodeFacts:
         if any(op.type == X86_OP_REG and insn.reg_name(op.reg).startswith("xmm") for op in insn.operands) \
                 and (insn.mnemonic.startswith("cvt") or insn.mnemonic.endswith(("sd", "ss"))):
             facts.floating_point = True
-        if insn.group(7) and address_operand is not None and address_operand <= insn.address and address_operand >= fn.low:
+        if insn.group(7) and address_operand is not None and start <= address_operand <= insn.address:
             facts.has_loop = True  # backward jump inside the function
 
-        leaves = insn.mnemonic == "jmp" and address_operand is not None and not fn.low <= address_operand < fn.high
+        leaves = insn.mnemonic == "jmp" and address_operand is not None and not fn.contains(address_operand)
         if insn.mnemonic == "call" or leaves:  # a jmp out of the function is a tail call
             target = address_operand if insn.operands[0].type == X86_OP_IMM else None
             name = (binary.imports.get(target) or binary.symbols.get(target)) if target is not None else None
@@ -668,7 +783,7 @@ def analyze_code(binary: Binary, fn: Function) -> CodeFacts:
             tracked.clear()
             continue
         if address_operand is not None and not insn.group(7):
-            facts.referenced.add(address_operand)
+            facts.referenced.add(binary.got.get(address_operand, address_operand))
         _, written = insn.regs_access()
         dest = _REG64.get(insn.reg_name(written[0])) if written else None
         source = insn.operands[1] if len(insn.operands) == 2 else None
@@ -939,7 +1054,7 @@ def _yaml_map(title: str, items: dict[str, int]) -> str:
 
 
 def extract_tasks(binary_path: Path, source_root: Path, *, variant: dict, binary_rel: str,
-                  load_unit: Callable[[str], RememberedUnit], original_root: str | None = None,
+                  load_unit: Callable[..., RememberedUnit], original_root: str | None = None,
                   skipped: list | None = None) -> Iterator[dict]:
     """Tasks for every out-of-line project function in ``binary_path``.
 
@@ -971,7 +1086,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
     scope = binary.scope(fn.cu.cu_offset)
     if scope.functions[fn.name] is not fn:
         raise Skip("compiler's specialised copy of a function")
-    unit = load_unit(unit_path)
+    unit = load_unit(unit_path, binary.signature(fn.cu.cu_offset))
     facts = analyze_code(binary, fn)
     global_by_addr = sorted(scope.globals.values(), key=lambda g: g.address)
 
@@ -1101,7 +1216,7 @@ def _task(binary, fn, local, variant, binary_rel, load_unit) -> dict:
         "variant": variant,
         "dedup_key": f"{fn.name}:{binary.e_type}:{facts.shape_hash[:16]}",
         "features": {
-            "size_bytes": fn.high - fn.low,
+            "size_bytes": fn.size,
             "instructions": facts.instructions,
             "has_calls": bool(facts.calls or facts.indirect_calls),
             "indirect_calls": facts.indirect_calls,

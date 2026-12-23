@@ -116,7 +116,8 @@ class CandidateTests(unittest.TestCase):
             subprocess.run([*command, "-o", "a.o"], cwd=work, check=True)
             (work / "compile_commands.json").write_text(json.dumps([{"directory": str(work), "file": "a.c", "arguments": command}]))
             saved = save_variant_sources([work / "a.o"], work, Path(tmp) / "saved", {"name": "v", "cflags": "-g"})
-            self.assertEqual(json.loads((saved / MANIFEST).read_text())["arguments"], {str(work / "a.c"): command})
+            (version,) = json.loads((saved / MANIFEST).read_text())["units"][str(work / "a.c")]
+            self.assertEqual(version["arguments"], command)
             head, body, *_ = unit_loader(saved)(str(work / "a.c")).standalone("f", set(), set())
         self.assertIsNone(compile_error(head + body))
 
@@ -204,7 +205,7 @@ class CandidateTests(unittest.TestCase):
             subprocess.run("gcc -DN=3 -MD -MF a.d -c a.c -o a.o", shell=True, check=True, cwd=work / "sub",
                            env={**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"})
             self.assertTrue((work / "sub" / "a.o").is_file())
-            text = preprocess(compile_commands(work)[str(work / "sub" / "a.c")])
+            text = preprocess(*compile_commands(work)[str(work / "sub" / "a.c")])
         self.assertIn(b"int a = 3;", text)
 
     def test_format_types(self):
@@ -304,6 +305,109 @@ def extract(source: str, *flags: str, compiler: str = "gcc", output: str = "a.o"
             binary, saved, variant=variant, binary_rel="a", load_unit=unit_loader(saved),
             original_root=str(work), skipped=skipped)}
         return tasks, skipped, _load_binary(binary)
+
+
+class BinaryFactsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_clang_globals_are_bound(self):
+        source = "static int quiet = 0; void hush(int x) { quiet = x; } int loud(void) { return !quiet; } int main(void) { return loud(); }"
+        for dwarf in ("-gdwarf-4", "-gdwarf-5"):
+            tasks, *_ = extract(source, "-O0", dwarf, compiler="clang", output="a")
+            self.assertIn("extern int quiet;", tasks["loud"]["candidate"])
+            self.assertIn("quiet:", tasks["loud"]["bindings"])
+            self.assertEqual(tasks["loud"]["global_types"], {"quiet": {"type": "int quiet", "size": 4}})
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_function_with_a_cold_part(self):
+        source = """__attribute__((cold, noinline)) void fail(int x) { __asm__ volatile("" :: "r"(x)); }
+            static __attribute__((noinline)) int split(int x) { if (x > 100) { fail(x); fail(x + 1); return -1; } return x * 3; }
+            int caller(int x) { return split(x) + 1; }
+            int main(int c, char **v) { return caller(c); }"""
+        for dwarf in ("-gdwarf-4", "-gdwarf-5"):
+            tasks, skipped, binary = extract(source, "-O2", dwarf, output="a")
+            split = next(f for f in binary.functions if f.name == "split")
+            self.assertEqual(len(split.parts), 2)
+            self.assertIn(("split", split.low), binary.named)
+            self.assertIn("fail:", tasks["split"]["bindings"])  # called only from the cold part
+            self.assertNotIn(".cold", tasks["split"]["bindings"])
+            self.assertFalse(tasks["split"]["features"]["has_loop"])
+            self.assertIn(f'split: "{tasks["split"]["function_address"]}"', tasks["caller"]["bindings"])
+            self.assertNotIn("* 3", tasks["caller"]["candidate"])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_addresses_loaded_from_the_got(self):
+        source = """int shared = 1; int *table[] = {&shared};
+            int twice(int x) { return x * 2; }
+            int (*pick(void))(int) { return twice; }
+            int read(void) { return shared; }
+            int *first(void) { return table[0]; }"""
+        tasks, _, _ = extract(source, "-O0", "-fPIC", "-shared", output="liba.so")
+        self.assertIn(f'twice: "{tasks["twice"]["function_address"]}"', tasks["pick"]["bindings"])
+        self.assertNotIn("* 2", tasks["pick"]["candidate"])
+        self.assertIn("shared:", tasks["read"]["bindings"])
+        self.assertIn("table:", tasks["first"]["bindings"])
+
+
+@unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+class RepeatedCompileTests(unittest.TestCase):
+    """One source file compiled several times with different macros."""
+
+    def build(self, tmp: str, source: str, *variants: tuple[str, ...], extra: tuple[list[str], ...] = (), compiler: str = "gcc"):
+        work = (Path(tmp) / "work").resolve()
+        work.mkdir()
+        (work / "a.c").write_text(source)
+        commands, binaries = [], []
+        for i, macros in enumerate(variants):
+            commands.append([compiler, "-g", "-O0", *macros, "-c", "a.c", "-o", f"{i}.o"])
+            subprocess.run(commands[-1], cwd=work, check=True)
+            subprocess.run([compiler, f"{i}.o", "-o", f"p{i}"], cwd=work, check=True)
+            binaries.append(work / f"p{i}")
+        (work / "compile_commands.json").write_text(json.dumps(
+            [{"directory": str(work), "file": "a.c", "arguments": c} for c in (*commands, *extra)]))
+        saved = save_variant_sources(binaries, work, Path(tmp) / "saved", variant := {"name": "v", "cflags": "-g -O0"})
+        load, results = unit_loader(saved), []
+        for binary in binaries:
+            skipped = []
+            results.append(({t["name"]: t for t in extract_tasks(
+                binary, saved, variant=variant, binary_rel=binary.name, load_unit=load,
+                original_root=str(work), skipped=skipped)}, {s["name"]: s["reason"] for s in skipped}))
+        return results
+
+    def test_each_binary_gets_its_own_version(self):
+        source = """
+            #if N == 1
+            int main(void) { return 1; }
+            #else
+            int helper(int x) { return x + N; }
+            int main(void) { return helper(N); }
+            #endif"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (one, _), (two, _) = self.build(tmp, source, ("-DN=1",), ("-DN=2",), extra=(["gcc", "-MM", "-DN=3", "a.c", "-o", "a.d"],))
+        self.assertIn("return 1;", one["main"]["candidate"])
+        self.assertIn("helper(2)", two["main"]["candidate"])
+        self.assertIn("helper", two)
+
+    def test_versions_with_thread_local_variables(self):
+        source = "__thread int t; int main(void) { if (N > 1) t += N; return t + N; }"
+        for compiler in filter(shutil.which, ("gcc", "clang")):
+            with tempfile.TemporaryDirectory() as tmp:
+                results = self.build(tmp, source, ("-DN=1",), ("-DN=2",), compiler=compiler)
+            for n, (tasks, _) in enumerate(results, 1):
+                self.assertIn(f"return t + {n};", tasks["main"]["candidate"])
+
+    def test_versions_that_cannot_be_told_apart_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for tasks, skipped in self.build(tmp, "int main(void) { return N; }", ("-DN=1",), ("-DN=2",)):
+                self.assertNotIn("main", tasks)
+                self.assertEqual(skipped["main"], "several compiled versions of the source file match the binary")
+
+    def test_rewritten_object_keeps_the_last_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "compile_commands.json").write_text(json.dumps(
+                [{"directory": str(work), "command": f"gcc -DN={n} -c a.c"} for n in (1, 2)]))
+            (command,) = compile_commands(work)[str(work / "a.c")]
+        self.assertIn("-DN=2", command["arguments"])
 
 
 @unittest.skipUnless(shutil.which("gcc"), "needs gcc")

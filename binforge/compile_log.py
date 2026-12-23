@@ -8,11 +8,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 LOG = "binforge_compile_log.jsonl"
 SHIMS = "binforge_shims"
 DROP = {"-c", "-S", "-MD", "-MMD", "-MP", "-MG"}
+NO_CODE = {"-M", "-MM", "-E", "-fsyntax-only"}
 DROP_WITH_VALUE = {"-o", "-MF", "-MT", "-MQ"}
 
 _SHIM = """#!{python} -IS
@@ -42,20 +44,42 @@ def install_shims(work_dir: Path, compilers: list[str], path: str) -> Path:
     return shims
 
 
-def compile_commands(work_dir: Path) -> dict[str, dict]:
-    """Last recorded command per source file, keyed by resolved source path."""
+def _output(argv: list[str], source: str) -> str:
+    named = [value for flag, value in zip(argv, argv[1:]) if flag == "-o"]
+    return named[-1] if named else f"{Path(source).stem}.o" if "-c" in argv else "a.out"
+
+
+def compile_commands(work_dir: Path) -> dict[str, list[dict]]:
+    """Recorded commands per resolved source path: the last one for each file they wrote.
+
+    One source can be compiled several times with different macros, for example for
+    a static and a shared library.
+    """
     log = work_dir / LOG
     entries = [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
     for database in (work_dir / "compile_commands.json", *work_dir.glob("bb_build_*/compile_commands.json")):
         entries += json.loads(database.read_text()) if database.is_file() else []
-    commands = {}
+    commands: dict[str, dict[str, dict]] = {}
     for entry in entries:
         argv = entry.get("arguments") or shlex.split(entry["command"])
+        if not NO_CODE.isdisjoint(argv):
+            continue
         for source in (a for a in argv[1:] if a.endswith(".c")):
             path = os.path.realpath(os.path.join(entry["directory"], source))
             others = {a for a in argv[1:] if a.endswith(".c") and a != source}
-            commands[path] = {"directory": entry["directory"], "arguments": [a for a in argv if a not in others]}
-    return commands
+            output = os.path.realpath(os.path.join(entry["directory"], _output(argv, source)))
+            commands.setdefault(path, {})[output] = {
+                "directory": entry["directory"], "arguments": [a for a in argv if a not in others], "output": output}
+    return {path: list(outputs.values()) for path, outputs in commands.items()}
+
+
+def distinct_sources(entries: Iterable[dict]) -> list[tuple[bytes, list[dict]]]:
+    """Each different preprocessed text, with the commands that give it."""
+    texts: dict[bytes, list[dict]] = {}
+    for entry in entries:
+        if (text := preprocess(entry)) is not None:
+            texts.setdefault(text, []).append(entry)
+    return list(texts.items())
 
 
 def preprocess(entry: dict) -> bytes | None:
